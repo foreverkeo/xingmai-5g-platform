@@ -6,3 +6,359 @@ datasource db {
   provider = "postgresql"
   url      = env("DATABASE_URL")
 }
+
+enum UserRole {
+  GOV_EDITOR    // 新闻中心编辑（仅编发与发测试组）
+  GOV_REVIEWER  // 处室复审（不可审本人提交）
+  GOV_APPROVER  // 分管领导终审（不可审本人提交或复审）
+  OPS_ADMIN     // 星脉运维管理员
+  SEC_ADMIN     // 安全保密员（白名单/明文导出复核/销毁）
+  AUDITOR       // 审计员（只读审计日志与报表）
+}
+
+enum CarrierCode {
+  CMCC // 中国移动
+  CTCC // 中国电信
+  CUCC // 中国联通
+  CBN  // 中国广电 (192)
+}
+
+enum DriverMode {
+  DIRECT_API     // Mode 1: 运营商直连协议 (移动V2.1.21 / 电信联通MaaP / 二期CMPP等)
+  AGGREGATOR_API // Mode 2: 第三方聚合平台开放API
+  MCP_CLIENT     // Mode 3: 标准 MCP over HTTP 驱动 (如梦网天慧阅信 MCP)
+  BROWSER_RPA    // Mode 4: Playwright + HITL人工接管 + AI DOM自愈
+}
+
+enum MessageFormat {
+  RCS_5G     // 5G消息 (GSMA UP 2.4)
+  AIM_YUEXIN // 5G阅信 (AIM增强短信)
+  VMS_VIDEO  // 视频短信 (5G视信)
+  SMS_TEXT   // 传统短信 (<=70字锁)
+}
+
+enum FallbackMode {
+  MODE_A // 日常经济高效型: 5G(60s) -> 阅信 -> 短信
+  MODE_B // 重大宣传视觉增强型: 5G(60s) -> 阅信 -> 视频短信 -> 短信
+  MODE_C // 突发警情极速兜底型: 5G(15s) -> 短信
+}
+
+enum UeLevel {
+  L1_RCS
+  L2_AIM
+  L3_VMS
+  L4_SMS
+  UNKNOWN
+}
+
+enum IssueStatus {
+  DRAFT
+  TEST_VERIFIED
+  PENDING_REVIEW
+  PENDING_APPROVAL
+  COOLING_DOWN   // 3-5分钟冷静期（可一键熔断）
+  REVOKED        // 已熔断撤回
+  DISPATCHING
+  COMPLETED
+  REJECTED
+}
+
+model Tenant {
+  id              String   @id @default(cuid())
+  code            String   @unique // 如 "zj_gat_news_2027"
+  name            String   // "浙江省公安厅新闻中心"
+  annualQuota     Int      @default(5880000)
+  usedQuota       Int      @default(0)
+  warnRatioYellow Float    @default(0.85)
+  warnRatioRed    Float    @default(0.95)
+  allowedDomains  String[] // ["gat.zj.gov.cn", "pasb.gat.zj.gov.cn"]
+  createdAt       DateTime @default(now())
+}
+
+model SysUser {
+  id           String   @id @default(cuid())
+  tenantId     String
+  username     String   @unique
+  realName     String
+  passwordHash String   // bcrypt
+  role         UserRole
+  mobileEnc    String
+  mobileMask   String
+  totpEnabled  Boolean  @default(true)
+  isActive     Boolean  @default(true)
+  createdAt    DateTime @default(now())
+}
+
+model SysIpWhitelist {
+  id        String   @id @default(cuid())
+  tenantId  String
+  cidr      String   // 支持单IP或CIDR
+  remark    String?
+  enabled   Boolean  @default(true)
+  createdAt DateTime @default(now())
+}
+
+// Append-Only 防篡改审计日志（留存 >=180 天，数据库触发器拦截 UPDATE/DELETE）
+model SysAuditLog {
+  id         String   @id @default(cuid())
+  tenantId   String
+  userId     String?
+  realName   String?
+  module     String   // COMPOSE / APPROVAL / REPORT_EXPORT / CHANNEL / RPA_HITL / DESTROY
+  action     String
+  targetId   String?
+  clientIp   String
+  userAgent  String?
+  durationMs Int      @default(0)
+  result     String   // SUCCESS / BLOCKED / FAILED
+  detailJson Json?
+  createdAt  DateTime @default(now())
+
+  @@index([tenantId, createdAt])
+  @@index([module, action])
+}
+
+model Chatbot {
+  id            String   @id @default(cuid())
+  tenantId      String
+  brandName     String   // "浙江省公安厅新闻中心"
+  shortName     String?  // "平安时报"
+  signature     String   // "【浙江省公安厅新闻中心】"
+  logoUrl       String
+  description   String
+  homepageUrl   String
+  servicePhone  String?
+  menuJson      Json     // UP 2.4 3x4 固定菜单（入库前校验 <=25 Bytes）
+  activeVersion Int      @default(1)
+  updatedAt     DateTime @updatedAt
+}
+
+model ChatbotCarrierBinding {
+  id          String      @id @default(cuid())
+  chatbotId   String
+  carrier     CarrierCode
+  chatbotUri  String      // 如 sip:106805719999@botplatform.rcs.chinamobile.com
+  cspId       String?
+  credEnc     String?     // AES加密存储 cspToken / appId+appKey
+  auditStatus String      // PENDING / APPROVED / REJECTED
+  rejectNote  String?
+  updatedAt   DateTime    @updatedAt
+
+  @@unique([chatbotId, carrier])
+}
+
+model NewsIssue {
+  id                 String       @id @default(cuid())
+  tenantId           String
+  chatbotId          String
+  issueNo            String       // 如 "2027-001"
+  templateType       String       @default("COMMERCIAL") // COMMERCIAL / TEST (借鉴twise)
+  title              String
+  summary            String
+  coverMediaUrl      String
+  targetUrl          String       // 官方电子报原链
+  shortUrl           String?      // 压缩后官方短链
+  cardPayloadJson    Json         // UP 2.4 单/多卡片完整结构
+  aimTemplateId      String?      // 绑定 5G 阅信模板ID
+  vmsTemplateId      String?      // 绑定 视频短信模板ID
+  fallbackMode       FallbackMode @default(MODE_A)
+  smsFallbackText    String       // 硬约束 <=70字（含签名与短链）
+  recipientGroupId   String
+  targetCount        Int          @default(0)
+  contentSha256      String       // 24小时防重复提交哈希（护栏5）
+  precheckJson       Json         // 6项红绿灯自动体检结果快照（护栏6）
+  testVerifiedAt     DateTime?    // 测试白名单核验时间（护栏1物理双锁）
+  testVerifiedBy     String?
+  editorId           String
+  reviewerId         String?
+  approverId         String?
+  status             IssueStatus  @default(DRAFT)
+  emergencyFastTrack Boolean      @default(false) // 突发警情绿通跳过冷静期
+  coolingUntil       DateTime?    // 3-5分钟冷静期截止时间（护栏4）
+  scheduledAt        DateTime?
+  createdAt          DateTime     @default(now())
+  updatedAt          DateTime     @updatedAt
+
+  @@unique([tenantId, issueNo])
+  @@index([contentSha256, createdAt])
+}
+
+model IssueApproval {
+  id         String   @id @default(cuid())
+  issueId    String
+  stage      String   // REVIEW (复审) / APPROVE (终审)
+  operatorId String
+  decision   String   // APPROVED / REJECTED
+  signCode   String?  // 电子签发单号
+  comment    String?
+  createdAt  DateTime @default(now())
+
+  @@index([issueId])
+}
+
+model RecipientGroup {
+  id        String   @id @default(cuid())
+  tenantId  String
+  name      String
+  isTest    Boolean  @default(false) // true=内部测试白名单, false=全量发布组（护栏1物理隔离）
+  totalCnt  Int      @default(0)
+  createdAt DateTime @default(now())
+}
+
+model RecipientMember {
+  id         String      @id @default(cuid())
+  groupId    String
+  mobileHash String
+  mobileEnc  String
+  mobileMask String
+  carrier    CarrierCode
+  createdAt  DateTime    @default(now())
+
+  @@unique([groupId, mobileHash])
+}
+
+// 母单表（防重计费核心：同一母单 billCount 恒为 0 或 1）
+model MsgParentTask {
+  parentMsgId    String         @id // 全局唯一 UUID/Snowflake
+  tenantId       String
+  issueId        String
+  batchId        String
+  mobileHash     String
+  mobileEnc      String
+  mobileMask     String
+  carrier        CarrierCode
+  vendorBrand    String?        // 终端厂商（HUAWEI/XIAOMI/OPPO/VIVO/HONOR/APPLE，借鉴twise效果漏斗）
+  fallbackMode   FallbackMode
+  directRouteLvl UeLevel        @default(UNKNOWN) // 一步直投命中等级
+  finalChannel   MessageFormat?
+  finalStatus    String         // PENDING / DELIVRD / EXCLUDED / FAILED
+  isFallback     Boolean        @default(false)
+  fallbackReason String?
+  excludeReason  String?        // EX_EMPTY / EX_STOP / EX_BLACK / EX_FMT
+  billCount      Int            @default(0) // 终态成功置 1，其余为 0
+  // 借鉴 twise.cn 传播效果漏斗指标
+  aimParsed      Boolean        @default(false)
+  aimParsedAt    DateTime?
+  exposedPv      Int            @default(0)
+  clickedPv      Int            @default(0)
+  submitTime     DateTime       @default(now())
+  deliverTime    DateTime?
+
+  @@index([issueId, finalStatus])
+  @@index([mobileHash, submitTime])
+  @@index([submitTime])
+}
+
+// 子单尝试表（3秒全链路溯源 + 发送态/解析态解耦）
+model MsgChildAttempt {
+  id              String        @id @default(cuid())
+  parentMsgId     String
+  attemptNo       Int           // 1, 2, 3, 4
+  channelFormat   MessageFormat
+  driverMode      DriverMode
+  channelConfigId String
+  upstreamMsgId   String?
+  sendStatus      String        // ACCEPTED / DELIVRD / FAILED / TIMEOUT
+  parseStatus     String?       // 阅信专用：PENDING / PARSED / UNPARSED（借鉴twise）
+  rawErrCode      String?
+  stdErrCode      String?       // 归一化错误码
+  deliverMs       Int?
+  sentAt          DateTime      @default(now())
+  receiptAt       DateTime?
+  parsedAt        DateTime?
+
+  @@index([parentMsgId])
+  @@index([upstreamMsgId])
+}
+
+model UeCapabilityProfile {
+  mobileHash         String   @id
+  level              UeLevel  @default(UNKNOWN)
+  vendorBrand        String?
+  consecutiveRcsFail Int      @default(0)
+  lastProbedAt       DateTime @default(now())
+  updatedAt          DateTime @updatedAt
+}
+
+model DeadNumberQuarantine {
+  mobileHash       String   @id
+  mobileMask       String
+  consecutiveFails Int      @default(0)
+  lastErrCode      String
+  status           String   @default("PENDING_REVIEW") // PENDING_REVIEW / PAUSED / RELEASED
+  updatedAt        DateTime @updatedAt
+}
+
+model MnpRouting {
+  mobileHash    String      @id
+  origCarrier   CarrierCode
+  targetCarrier CarrierCode
+  updatedAt     DateTime    @updatedAt
+}
+
+model Blacklist {
+  id         String   @id @default(cuid())
+  tenantId   String
+  mobileHash String
+  scope      String   // GLOBAL / TENANT / CHATBOT
+  source     String   // USER_TD / COMPLAINT / THIRD_PARTY
+  createdAt  DateTime @default(now())
+
+  @@unique([tenantId, mobileHash, scope])
+}
+
+model ChannelConfig {
+  id               String          @id @default(cuid())
+  name             String
+  carrier          CarrierCode
+  driverMode       DriverMode
+  supportedFormats MessageFormat[]
+  endpointUrl      String?
+  credEnc          String?         // AES加密凭证
+  maxTps           Int             @default(5000)
+  weight           Int             @default(100)
+  isBackup         Boolean         @default(false)
+  enabled          Boolean         @default(true)
+  healthy          Boolean         @default(true)
+  lastRttMs        Int?
+  updatedAt        DateTime        @updatedAt
+}
+
+model BrowserRpaJob {
+  id              String   @id @default(cuid())
+  channelConfigId String
+  jobType         String   // CHATBOT_FILING / BATCH_SEND / RECEIPT_HARVEST
+  refId           String?  // 关联 issueId 或 chatbotId
+  status          String   // QUEUED / RUNNING / WAITING_HUMAN_INTERVENTION / DOM_HEALING / COMPLETED / FAILED
+  hitlReason      String?  // CAPTCHA / 2FA / FINAL_SEND_CONFIRM
+  latestSnapUrl   String?  // S3/MinIO 实时截图 URL
+  videoUrl        String?  // 全流程审计录屏 URL
+  healingDiffJson Json?    // AI DOM 自愈建议（oldSelector vs newSelector）
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+}
+
+model ShortLinkBatch {
+  id        String   @id @default(cuid())
+  issueId   String
+  shortUrl  String   @unique
+  targetUrl String
+  genCount  Int      @default(0)
+  parsedCnt Int      @default(0)
+  expiresAt DateTime
+  createdAt DateTime @default(now())
+}
+
+model ExportTask {
+  id           String    @id @default(cuid())
+  tenantId     String
+  requesterId  String
+  approverId   String?   // 明文导出双人审批人
+  includePlain Boolean   @default(false)
+  filterJson   Json
+  status       String    // PENDING_APPROVAL / PROCESSING / READY / EXPIRED
+  fileUrl      String?
+  fileSha256   String?
+  expiresAt    DateTime? // 默认24小时自动失效
+  createdAt    DateTime  @default(now())
+}
