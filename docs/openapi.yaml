@@ -1,0 +1,482 @@
+openapi: 3.0.3
+info:
+  title: 星脉 5G 消息融合云通信平台 — 北向标准 OpenAPI
+  description: 浙江省公安厅新闻中心《平安时报》5G 消息融合云通信平台对外接口契约（支持 HMAC-SHA256 防重放鉴权、三级智能回落与融合报表）。
+  version: 1.0.0
+components:
+  securitySchemes:
+    HmacKey:
+      type: apiKey
+      in: header
+      name: X-Signature
+      description: 配合 X-App-Key、X-Timestamp(±300s)、X-Nonce(5分钟防重) 的 HMAC-SHA256 签名
+  schemas: {}
+paths:
+  /health:
+    get:
+      responses:
+        "200":
+          description: Default Response
+  /api/internal/assets/{*}:
+    get:
+      parameters:
+        - schema:
+            type: string
+          in: path
+          name: "*"
+          required: true
+      responses:
+        "200":
+          description: Default Response
+  /api/internal/events/stream:
+    get:
+      responses:
+        "200":
+          description: Default Response
+  /api/internal/auth/login:
+    post:
+      responses:
+        "200":
+          description: Default Response
+  /api/internal/auth/quick-switch:
+    post:
+      responses:
+        "200":
+          description: Default Response
+  /api/internal/auth/logout:
+    post:
+      responses:
+        "200":
+          description: Default Response
+  /api/internal/auth/me:
+    get:
+      responses:
+        "200":
+          description: Default Response
+  /api/internal/gov/recipient-groups:
+    get:
+      responses:
+        "200":
+          description: Default Response
+  /api/internal/gov/issues:
+    get:
+      responses:
+        "200":
+          description: Default Response
+    post:
+      responses:
+        "200":
+          description: Default Response
+  /api/internal/gov/issues/{id}:
+    get:
+      parameters:
+        - schema:
+            type: string
+          in: path
+          name: id
+          required: true
+      responses:
+        "200":
+          description: Default Response
+    put:
+      parameters:
+        - schema:
+            type: string
+          in: path
+          name: id
+          required: true
+      responses:
+        "200":
+          description: Default Response
+  /api/internal/gov/issues/clone:
+    post:
+      responses:
+        "200":
+          description: Default Response
+  /api/internal/gov/issues/ai-adapt:
+    post:
+      responses:
+        "200":
+          description: Default Response
+  /api/internal/gov/issues/{id}/precheck:
+    post:
+      parameters:
+        - schema:
+            type: string
+          in: path
+          name: id
+          required: true
+      responses:
+        "200":
+          description: Default Response
+  /api/internal/gov/issues/{id}/test-send:
+    post:
+      parameters:
+        - schema:
+            type: string
+          in: path
+          name: id
+          required: true
+      responses:
+        "200":
+          description: Default Response
+  /api/internal/gov/issues/{id}/submit:
+    post:
+      parameters:
+        - schema:
+            type: string
+          in: path
+          name: id
+          required: true
+      responses:
+        "200":
+          description: Default Response
+  /api/internal/gov/issues/{id}/review:
+    post:
+      parameters:
+        - schema:
+            type: string
+          in: path
+          name: id
+          required: true
+      responses:
+        "200":
+          description: Default Response
+  /api/internal/gov/issues/{id}/approve:
+    post:
+      parameters:
+        - schema:
+            type: string
+          in: path
+          name: id
+          required: true
+      responses:
+        "200":
+          description: Default Response
+  /api/internal/gov/issues/{id}/revoke:
+    post:
+      parameters:
+        - schema:
+            type: string
+          in: path
+          name: id
+          required: true
+      responses:
+        "200":
+          description: Default Response
+  /api/internal/gov/issues/{id}/dispatch-now:
+    post:
+      parameters:
+        - schema:
+            type: string
+          in: path
+          name: id
+          required: true
+      responses:
+        "200":
+          description: Default Response
+  /api/internal/gov/reports/overview:
+    get:
+      responses:
+        "200":
+          description: Default Response
+  /api/internal/gov/reports/trace:
+    get:
+      responses:
+        "200":
+          description: Default Response
+  /api/internal/gov/exports:
+    get:
+      responses:
+        "200":
+          description: Default Response
+    post:
+      responses:
+        "200":
+          description: Default Response
+  /api/internal/gov/exports/{id}/approve:
+    post:
+      parameters:
+        - schema:
+            type: string
+          in: path
+          name: id
+          required: true
+      responses:
+        "200":
+          description: Default Response
+  /api/internal/gov/exports/{id}/download:
+    get:
+      parameters:
+        - schema:
+            type: string
+          in: path
+          name: id
+          required: true
+      responses:
+        "200":
+          description: Default Response
+  /api/internal/gov/brand:
+    get:
+      responses:
+        "200":
+          description: Default Response
+    put:
+      responses:
+        "200":
+          description: Default Response
+  /api/internal/ops/monitor:
+    get:
+      responses:
+        "200":
+          description: Default Response
+  /api/internal/ops/channels:
+    get:
+      responses:
+        "200":
+          description: Default Response
+    post:
+      responses:
+        "200":
+          description: Default Response
+  /api/internal/ops/channels/{id}:
+    put:
+      parameters:
+        - schema:
+            type: string
+          in: path
+          name: id
+          required: true
+      responses:
+        "200":
+          description: Default Response
+  /api/internal/ops/channels/{id}/switch:
+    post:
+      parameters:
+        - schema:
+            type: string
+          in: path
+          name: id
+          required: true
+      responses:
+        "200":
+          description: Default Response
+  /api/internal/ops/mnp:
+    get:
+      responses:
+        "200":
+          description: Default Response
+  /api/internal/ops/mnp/import:
+    post:
+      responses:
+        "200":
+          description: Default Response
+  /api/internal/ops/profiles/stats:
+    get:
+      responses:
+        "200":
+          description: Default Response
+  /api/internal/ops/quarantine:
+    get:
+      responses:
+        "200":
+          description: Default Response
+  /api/internal/ops/quarantine/{mobileHash}/release:
+    post:
+      parameters:
+        - schema:
+            type: string
+          in: path
+          name: mobileHash
+          required: true
+      responses:
+        "200":
+          description: Default Response
+  /api/internal/ops/rpa/jobs:
+    get:
+      responses:
+        "200":
+          description: Default Response
+  /api/internal/ops/rpa/jobs/trigger:
+    post:
+      responses:
+        "200":
+          description: Default Response
+  /api/internal/ops/rpa/jobs/{id}/hitl:
+    post:
+      parameters:
+        - schema:
+            type: string
+          in: path
+          name: id
+          required: true
+      responses:
+        "200":
+          description: Default Response
+  /api/internal/ops/rpa/jobs/{id}/heal:
+    post:
+      parameters:
+        - schema:
+            type: string
+          in: path
+          name: id
+          required: true
+      responses:
+        "200":
+          description: Default Response
+  /api/internal/ops/filings:
+    get:
+      responses:
+        "200":
+          description: Default Response
+  /api/internal/ops/filings/trigger-rpa:
+    post:
+      responses:
+        "200":
+          description: Default Response
+  /api/internal/ops/security/whitelists:
+    get:
+      responses:
+        "200":
+          description: Default Response
+    post:
+      responses:
+        "200":
+          description: Default Response
+  /api/internal/ops/security/whitelists/{id}:
+    delete:
+      parameters:
+        - schema:
+            type: string
+          in: path
+          name: id
+          required: true
+      responses:
+        "200":
+          description: Default Response
+  /api/internal/ops/security/audit-logs:
+    get:
+      responses:
+        "200":
+          description: Default Response
+  /api/internal/ops/security/destroy-wizard:
+    post:
+      responses:
+        "200":
+          description: Default Response
+  /api/internal/sandbox/config:
+    get:
+      responses:
+        "200":
+          description: Default Response
+    post:
+      responses:
+        "200":
+          description: Default Response
+  /api/internal/sandbox/burst-40k:
+    post:
+      responses:
+        "200":
+          description: Default Response
+  /api/internal/sandbox/fault-cmcc:
+    post:
+      responses:
+        "200":
+          description: Default Response
+  /api/internal/sandbox/recover-cmcc:
+    post:
+      responses:
+        "200":
+          description: Default Response
+  /api/internal/sandbox/trigger-hitl:
+    post:
+      responses:
+        "200":
+          description: Default Response
+  /api/v1/auth/token:
+    post:
+      summary: 获取北向 API 访问令牌
+      tags:
+        - Northbound OpenAPI v1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - appKey
+                - appSecret
+              properties:
+                appKey:
+                  type: string
+                  example: xm_zj_gat_2027
+                appSecret:
+                  type: string
+                  example: xm_secret_2027_pasb
+      responses:
+        "200":
+          description: Default Response
+  /api/v1/5gmsg/media/upload:
+    post:
+      summary: 上传 5G 消息富媒体素材（HMAC-SHA256 鉴权）
+      tags:
+        - Northbound OpenAPI v1
+      security:
+        - HmacKey: []
+      responses:
+        "200":
+          description: Default Response
+  /api/v1/5gmsg/send:
+    post:
+      summary: 提交 5G 消息/三级回落融合发送批次
+      tags:
+        - Northbound OpenAPI v1
+      security:
+        - HmacKey: []
+      responses:
+        "200":
+          description: Default Response
+  /api/v1/5gmsg/report/query:
+    post:
+      summary: 查询批次或单号母子单状态报告
+      tags:
+        - Northbound OpenAPI v1
+      security:
+        - HmacKey: []
+      responses:
+        "200":
+          description: Default Response
+  /api/v1/5gmsg/callback/test:
+    post:
+      summary: 异步回执回调 {customerCallbackUrl} 退避重试测试端点
+      tags:
+        - Northbound OpenAPI v1
+      security:
+        - HmacKey: []
+      responses:
+        "200":
+          description: Default Response
+  /api/v1/stats/query:
+    get:
+      summary: 查询综合成功率与分渠道统计数据
+      tags:
+        - Northbound OpenAPI v1
+      security:
+        - HmacKey: []
+      responses:
+        "200":
+          description: Default Response
+  /api/v1/stats/export:
+    post:
+      summary: 发起融合报表异步导出任务
+      tags:
+        - Northbound OpenAPI v1
+      security:
+        - HmacKey: []
+      responses:
+        "200":
+          description: Default Response
+servers:
+  - url: http://localhost:4000
+    description: 本地开发与沙箱服务
