@@ -8,7 +8,16 @@ import { uploadAssetBuffer } from "./s3-storage.js";
 import { generateDomHealingSuggestion } from "../healing/dom-healer.js";
 
 const SSE_CHANNEL = "xingmai:sse:events";
-const CHROME_PATH = process.env.CHROME_EXECUTABLE_PATH ?? "/usr/bin/google-chrome";
+
+function resolveChromeExecutable(): string | undefined {
+  const candidates = [
+    process.env.CHROME_EXECUTABLE_PATH,
+    "/usr/bin/chromium",
+    "/usr/bin/chromium-browser",
+    "/usr/bin/google-chrome",
+  ].filter((p): p is string => Boolean(p && p.trim()));
+  return candidates.find((p) => fs.existsSync(p));
+}
 
 export interface ActiveHitlSession {
   jobId: string;
@@ -121,7 +130,7 @@ export async function startHitlBrowserJob(input: {
 
   const videoDir = fs.mkdtempSync(path.join(os.tmpdir(), `xingmai-rpa-${job.id}-`));
   const browser = await chromium.launch({
-    executablePath: fs.existsSync(CHROME_PATH) ? CHROME_PATH : undefined,
+    executablePath: resolveChromeExecutable(),
     headless: process.env.BROWSER_AGENT_HEADLESS !== "false",
     args: ["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage"],
   });

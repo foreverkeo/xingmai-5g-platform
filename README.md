@@ -52,6 +52,16 @@ pnpm test
 pnpm build
 ```
 
+## Oracle 云主机一键部署（`xm5g.foreverkeo.com`）
+
+兼容 ARM64 (Ampere A1) 与 AMD64，与宿主机 Caddy 共存（仅绑定 `127.0.0.1:18085`）：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/foreverkeo/xingmai-5g-platform/main/deploy/oracle-deploy.sh | sudo bash
+```
+
+完整 3 步上线与运维指南见 [`deploy/ORACLE_DEPLOY.md`](./deploy/ORACLE_DEPLOY.md)。
+
 ### 演示账号（统一密码：`Xingmai@2027`，演示 2FA 动态码：`202700`）
 
 | 用户名 | 角色 | 可访问端 | 说明 |

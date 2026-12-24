@@ -1,6 +1,7 @@
 import { S3Client, PutObjectCommand, CreateBucketCommand, HeadBucketCommand, GetObjectCommand } from "@aws-sdk/client-s3";
 
-const endpoint = `http://${process.env.MINIO_ENDPOINT ?? "127.0.0.1"}:${process.env.MINIO_PORT ?? "9000"}`;
+const protocol = process.env.MINIO_USE_SSL === "true" ? "https" : "http";
+const endpoint = `${protocol}://${process.env.MINIO_ENDPOINT ?? "127.0.0.1"}:${process.env.MINIO_PORT ?? "9000"}`;
 const bucket = process.env.MINIO_BUCKET ?? "xingmai-assets";
 
 export const s3Client = new S3Client({

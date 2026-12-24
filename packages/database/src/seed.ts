@@ -72,7 +72,9 @@ async function main() {
   // 1. 租户：浙江省公安厅新闻中心
   await prisma.tenant.upsert({
     where: { code: "zj_gat_news_2027" },
-    update: {},
+    update: {
+      allowedDomains: ["gat.zj.gov.cn", "pasb.gat.zj.gov.cn", "foreverkeo.com", "127.0.0.1", "localhost"],
+    },
     create: {
       id: DEFAULT_TENANT_ID,
       code: "zj_gat_news_2027",
@@ -81,7 +83,7 @@ async function main() {
       usedQuota: 40000,
       warnRatioYellow: 0.85,
       warnRatioRed: 0.95,
-      allowedDomains: ["gat.zj.gov.cn", "pasb.gat.zj.gov.cn", "127.0.0.1", "localhost"],
+      allowedDomains: ["gat.zj.gov.cn", "pasb.gat.zj.gov.cn", "foreverkeo.com", "127.0.0.1", "localhost"],
     },
   });
 

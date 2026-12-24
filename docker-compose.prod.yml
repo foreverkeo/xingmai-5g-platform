@@ -1,0 +1,161 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: xm5g-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: xingmai_5g
+      POSTGRES_USER: xingmai
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+    volumes:
+      - xm5g_pgdata:/var/lib/postgresql/data
+    networks:
+      - xingmai_prod_net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U xingmai -d xingmai_5g"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  redis:
+    image: redis:7-alpine
+    container_name: xm5g-redis
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - xm5g_redisdata:/data
+    networks:
+      - xingmai_prod_net
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  # Internal S3-compatible storage (SeaweedFS Apache-2.0, ARM64 + AMD64, not exposed on host)
+  minio:
+    image: chrislusf/seaweedfs:latest
+    container_name: xm5g-s3
+    restart: unless-stopped
+    command:
+      [
+        "server",
+        "-dir=/data",
+        "-filer",
+        "-s3",
+        "-s3.port=9000",
+        "-s3.autoCreateBucket",
+        "-s3.config=/etc/seaweedfs/s3.json",
+        "-ip.bind=0.0.0.0"
+      ]
+    volumes:
+      - xm5g_s3data:/data
+      - ./infra/seaweedfs-s3.json:/etc/seaweedfs/s3.json:ro
+    networks:
+      - xingmai_prod_net
+
+  api-server:
+    image: xingmai-5g-app:latest
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: xm5g-api
+    restart: unless-stopped
+    shm_size: "1gb"
+    entrypoint: ["/app/deploy/docker-entrypoint-api.sh"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_started
+    environment:
+      NODE_ENV: production
+      API_PORT: "4000"
+      API_HOST: "0.0.0.0"
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-https://xm5g.foreverkeo.com}
+      DATABASE_URL: postgresql://xingmai:${POSTGRES_PASSWORD}@postgres:5432/xingmai_5g?schema=public
+      REDIS_URL: redis://redis:6379
+      MINIO_ENDPOINT: minio
+      MINIO_PORT: "9000"
+      MINIO_USE_SSL: "false"
+      MINIO_ACCESS_KEY: xingmai_minio
+      MINIO_SECRET_KEY: xingmai_minio_2027
+      MINIO_BUCKET: xingmai-assets
+      MINIO_PUBLIC_URL: http://minio:9000/xingmai-assets
+      AES_KEY_HEX: ${AES_KEY_HEX:?AES_KEY_HEX is required}
+      HMAC_PEPPER: ${HMAC_PEPPER:?HMAC_PEPPER is required}
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET is required}
+      DEMO_MODE: ${DEMO_MODE:-true}
+      DEMO_2FA_CODE: ${DEMO_2FA_CODE:-202700}
+      NORTHBOUND_APP_KEY: ${NORTHBOUND_APP_KEY:-xm_zj_gat_2027}
+      NORTHBOUND_APP_SECRET: ${NORTHBOUND_APP_SECRET:-xm_secret_2027_pasb}
+      CHROME_EXECUTABLE_PATH: /usr/bin/chromium
+      BROWSER_AGENT_HEADLESS: "true"
+      CORS_ORIGIN: ${PUBLIC_BASE_URL:-https://xm5g.foreverkeo.com}
+    networks:
+      - xingmai_prod_net
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:4000/health >/dev/null || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 18
+      start_period: 30s
+
+  dispatch-worker:
+    image: xingmai-5g-app:latest
+    container_name: xm5g-worker
+    restart: unless-stopped
+    command: ["node", "apps/dispatch-worker/dist/worker.js"]
+    depends_on:
+      api-server:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      DATABASE_URL: postgresql://xingmai:${POSTGRES_PASSWORD}@postgres:5432/xingmai_5g?schema=public
+      REDIS_URL: redis://redis:6379
+      AES_KEY_HEX: ${AES_KEY_HEX}
+      HMAC_PEPPER: ${HMAC_PEPPER}
+    networks:
+      - xingmai_prod_net
+
+  web-portal:
+    image: xingmai-5g-app:latest
+    container_name: xm5g-web
+    restart: unless-stopped
+    command: ["pnpm", "--filter", "@xingmai/web-portal", "start"]
+    depends_on:
+      api-server:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      API_INTERNAL_URL: http://api-server:4000
+      NEXT_PUBLIC_API_BASE: ""
+    networks:
+      - xingmai_prod_net
+
+  gateway:
+    image: nginx:1.27-alpine
+    container_name: xm5g-gateway
+    restart: unless-stopped
+    depends_on:
+      api-server:
+        condition: service_healthy
+      web-portal:
+        condition: service_started
+    volumes:
+      - ./deploy/nginx-gateway.conf:/etc/nginx/conf.d/default.conf:ro
+    ports:
+      - "127.0.0.1:${XM5G_HOST_PORT:-18085}:8085"
+    networks:
+      - xingmai_prod_net
+
+networks:
+  xingmai_prod_net:
+    driver: bridge
+
+volumes:
+  xm5g_pgdata:
+  xm5g_redisdata:
+  xm5g_s3data:

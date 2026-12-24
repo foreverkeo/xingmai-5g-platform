@@ -1,0 +1,18 @@
+# 星脉 5G 消息融合云通信平台（与 3d.foreverkeo.com / music.foreverkeo.com 同机共存）
+# 使用方式：将本文件内容追加至宿主机 /etc/caddy/Caddyfile，校验通过后执行 systemctl reload caddy
+
+xm5g.foreverkeo.com {
+    encode zstd gzip
+
+    # SSE 实时事件流禁用缓冲，确保冷静期倒计时/压测进度/HITL 告警毫秒级推送
+    @sse path /api/internal/events/stream*
+    handle @sse {
+        reverse_proxy 127.0.0.1:18085 {
+            flush_interval -1
+        }
+    }
+
+    handle {
+        reverse_proxy 127.0.0.1:18085
+    }
+}

@@ -18,7 +18,7 @@ export async function buildApiApp(): Promise<{
   app: FastifyInstance;
   close: () => Promise<void>;
 }> {
-  const app = Fastify({ logger: false });
+  const app = Fastify({ logger: false, trustProxy: true });
   const redis = createRedisConnection();
   const coolingQueue = createCoolingQueue(redis);
 
@@ -50,7 +50,14 @@ export async function buildApiApp(): Promise<{
           "浙江省公安厅新闻中心《平安时报》5G 消息融合云通信平台对外接口契约（支持 HMAC-SHA256 防重放鉴权、三级智能回落与融合报表）。",
         version: "1.0.0",
       },
-      servers: [{ url: "http://localhost:4000", description: "本地开发与沙箱服务" }],
+      servers: [
+        {
+          url: process.env.PUBLIC_BASE_URL || "https://xm5g.foreverkeo.com",
+          description: "生产环境 (xm5g.foreverkeo.com)",
+        },
+        { url: "/", description: "当前同源网关" },
+        { url: "http://localhost:4000", description: "本地开发服务" },
+      ],
       components: {
         securitySchemes: {
           HmacKey: {

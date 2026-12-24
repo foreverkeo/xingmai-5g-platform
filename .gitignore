@@ -13,6 +13,8 @@ out/
 .env
 .env.local
 .env.*.local
+.env.prod
+.env.prod.*
 
 # Logs & runtime
 *.log

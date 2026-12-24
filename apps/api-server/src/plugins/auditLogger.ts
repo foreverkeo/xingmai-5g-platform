@@ -38,6 +38,14 @@ export async function writeAuditLog(input: AuditLogInput): Promise<void> {
 }
 
 export function getClientIp(req: FastifyRequest): string {
+  const cfIp = req.headers["cf-connecting-ip"];
+  if (typeof cfIp === "string" && cfIp.trim()) {
+    return cfIp.trim();
+  }
+  const realIp = req.headers["x-real-ip"];
+  if (typeof realIp === "string" && realIp.trim()) {
+    return realIp.trim();
+  }
   const fwd = req.headers["x-forwarded-for"];
   if (typeof fwd === "string" && fwd.trim()) {
     return fwd.split(",")[0].trim();

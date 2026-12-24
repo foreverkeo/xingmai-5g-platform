@@ -478,5 +478,9 @@ paths:
         "200":
           description: Default Response
 servers:
+  - url: https://xm5g.foreverkeo.com
+    description: 生产环境 (xm5g.foreverkeo.com)
+  - url: /
+    description: 当前同源网关
   - url: http://localhost:4000
-    description: 本地开发与沙箱服务
+    description: 本地开发服务
