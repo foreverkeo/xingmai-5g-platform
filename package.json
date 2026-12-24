@@ -1,0 +1,26 @@
+{
+  "name": "xingmai-5g-platform",
+  "version": "0.1.0",
+  "private": true,
+  "packageManager": "pnpm@12.21.0",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "dev": "pnpm -r --parallel --if-present run dev",
+    "build": "pnpm -r --workspace-concurrency=1 --if-present run build",
+    "typecheck": "pnpm -r --workspace-concurrency=1 --if-present run typecheck",
+    "test": "pnpm -r --workspace-concurrency=1 --if-present run test",
+    "lint": "pnpm -r --if-present run lint",
+    "db:generate": "pnpm --filter @xingmai/database db:generate",
+    "db:push": "pnpm --filter @xingmai/database db:push",
+    "db:seed": "pnpm --filter @xingmai/database db:seed",
+    "db:setup-audit-guard": "pnpm --filter @xingmai/database db:setup-audit-guard"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "turbo": "^2.4.0",
+    "typescript": "^5.7.2",
+    "vitest": "^2.1.8"
+  }
+}

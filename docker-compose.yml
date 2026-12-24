@@ -1,0 +1,63 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: xingmai-postgres
+    restart: unless-stopped
+    ports:
+      - "5432:5432"
+    environment:
+      POSTGRES_DB: xingmai_5g
+      POSTGRES_USER: xingmai
+      POSTGRES_PASSWORD: xingmai_dev_2027
+    volumes:
+      - xingmai_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U xingmai -d xingmai_5g"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    container_name: xingmai-redis
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "6379:6379"
+    volumes:
+      - xingmai_redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # MinIO official Docker Hub / Quay images are no longer publicly pullable;
+  # SeaweedFS provides an Apache-2.0 S3-compatible gateway on port 9000 with full AWS SDK v3 support.
+  # Production deployments can point MINIO_ENDPOINT/PORT directly at MinIO, OSS, or COS.
+  minio:
+    image: chrislusf/seaweedfs:latest
+    container_name: xingmai-s3
+    restart: unless-stopped
+    command:
+      [
+        "server",
+        "-dir=/data",
+        "-filer",
+        "-s3",
+        "-s3.port=9000",
+        "-s3.autoCreateBucket",
+        "-s3.config=/etc/seaweedfs/s3.json",
+        "-ip.bind=0.0.0.0"
+      ]
+    ports:
+      - "9000:9000"
+      - "8888:8888"
+    volumes:
+      - xingmai_s3data:/data
+      - ./infra/seaweedfs-s3.json:/etc/seaweedfs/s3.json:ro
+
+volumes:
+  xingmai_pgdata:
+  xingmai_redisdata:
+  xingmai_s3data:

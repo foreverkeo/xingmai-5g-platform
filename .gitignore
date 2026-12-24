@@ -1,0 +1,28 @@
+# Dependencies
+node_modules/
+.pnpm-store/
+
+# Build outputs
+dist/
+.next/
+.turbo/
+out/
+*.tsbuildinfo
+
+# Environment & secrets
+.env
+.env.local
+.env.*.local
+
+# Logs & runtime
+*.log
+npm-debug.log*
+pnpm-debug.log*
+.DS_Store
+
+# Playwright & test artifacts
+test-results/
+playwright-report/
+coverage/
+tmp/
+*.webm
