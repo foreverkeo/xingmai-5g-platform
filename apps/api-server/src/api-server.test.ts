@@ -115,6 +115,12 @@ describe("Phase 4：Fastify 5 API、HMAC 防重放、RBAC 隔离、三审三校�
     const issueNo = cloneRes.body.issueNo as string;
     const targetCount = cloneRes.body.targetCount as number;
 
+    // 模拟编辑修改本期标题，避免命中上一轮测试的 24h SHA-256 防重锁
+    await agent
+      .put(`/api/internal/gov/issues/${createdIssueId}`)
+      .set("Authorization", `Bearer ${editorToken}`)
+      .send({ title: `平安时报 联调期次 ${issueNo} (${Date.now()})` });
+
     // 护栏 1：未测试核验提交审批 -> 400
     const blockedSubmit = await agent
       .post(`/api/internal/gov/issues/${createdIssueId}/submit`)

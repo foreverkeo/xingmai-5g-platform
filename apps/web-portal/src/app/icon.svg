@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120" fill="none">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="120" y2="120" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0B2E59"/>
+      <stop offset="100%" stop-color="#164E87"/>
+    </linearGradient>
+    <linearGradient id="gold" x1="28" y1="20" x2="92" y2="100" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FDE68A"/>
+      <stop offset="100%" stop-color="#D97706"/>
+    </linearGradient>
+  </defs>
+  <rect width="120" height="120" rx="26" fill="url(#bg)"/>
+  <path d="M60 18L94 31V57C94 79 78.5 96.5 60 103C41.5 96.5 26 79 26 57V31L60 18Z" stroke="url(#gold)" stroke-width="5" fill="#0B2E59" fill-opacity="0.6"/>
+  <path d="M60 34L66.5 47.2L81 49.3L70.5 59.5L73 74L60 67.2L47 74L49.5 59.5L39 49.3L53.5 47.2L60 34Z" fill="url(#gold)"/>
+  <text x="60" y="92" text-anchor="middle" fill="#F8FAFC" font-size="11" font-family="PingFang SC, Microsoft YaHei, sans-serif" font-weight="600" letter-spacing="1.5">平安时报</text>
+</svg>

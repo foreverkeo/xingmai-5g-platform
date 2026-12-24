@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 420" fill="none">
+  <defs>
+    <linearGradient id="c1" x1="0" y1="0" x2="800" y2="420" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#072244"/>
+      <stop offset="55%" stop-color="#0E3A6D"/>
+      <stop offset="100%" stop-color="#0D6E8A"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0" y1="0" x2="360" y2="0" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FBBF24"/>
+      <stop offset="100%" stop-color="#F59E0B"/>
+    </linearGradient>
+  </defs>
+  <rect width="800" height="420" fill="url(#c1)"/>
+  <circle cx="690" cy="95" r="140" fill="#38BDF8" fill-opacity="0.1"/>
+  <circle cx="720" cy="340" r="180" fill="#0EA5E9" fill-opacity="0.12"/>
+  <path d="M620 110L688 136V190C688 234 656 269 620 282C584 269 552 234 552 190V136L620 110Z" stroke="#FCD34D" stroke-width="5" fill="#0B2E59" fill-opacity="0.45"/>
+  <path d="M620 152L632 177L659 181L639 200L644 227L620 214L596 227L601 200L581 181L608 177L620 152Z" fill="#FCD34D"/>
+  <rect x="48" y="54" width="170" height="32" rx="16" fill="#F59E0B" fill-opacity="0.2" stroke="#FCD34D" stroke-width="1"/>
+  <text x="133" y="75" text-anchor="middle" fill="#FEF3C7" font-size="14" font-family="PingFang SC, Microsoft YaHei, sans-serif" font-weight="600">浙江省公安厅新闻中心</text>
+  <text x="48" y="156" fill="#FFFFFF" font-size="54" font-family="PingFang SC, Microsoft YaHei, sans-serif" font-weight="800" letter-spacing="3">平安时报</text>
+  <rect x="48" y="176" width="128" height="5" rx="2.5" fill="url(#accent)"/>
+  <text x="48" y="226" fill="#E0F2FE" font-size="26" font-family="PingFang SC, Microsoft YaHei, sans-serif" font-weight="600">全省冬季反诈守护行动全面启动</text>
+  <text x="48" y="268" fill="#BAE6FD" font-size="17" font-family="PingFang SC, Microsoft YaHei, sans-serif">聚焦 AI 换脸、冒充客服、虚假投资五大高发骗局</text>
+  <text x="48" y="366" fill="#7DD3FC" font-size="14" font-family="PingFang SC, Microsoft YaHei, sans-serif">2027年第1期 · 5G消息政务融媒直达 · 全国反诈专线 96110</text>
+</svg>

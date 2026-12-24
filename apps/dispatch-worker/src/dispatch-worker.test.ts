@@ -70,6 +70,13 @@ describe("Phase 2：七道防误操作护栏与三级智能回落状态机", () 
     };
     sm = new FallbackStateMachine(redis, fallbackQueue, selector);
 
+    // 清理测试号码的历史能力画像与死号隔离记录，保证重复运行幂等
+    const testHashes = ["13857199101", "13957199102", "13857199103", "13857199199"].map(
+      (m) => protectMobile(m).mobileHash
+    );
+    await prisma.ueCapabilityProfile.deleteMany({ where: { mobileHash: { in: testHashes } } });
+    await prisma.deadNumberQuarantine.deleteMany({ where: { mobileHash: { in: testHashes } } });
+
     await prisma.newsIssue.create({
       data: {
         id: testIssueId,

@@ -21,22 +21,23 @@ export function registerOpsRoutes(app: FastifyInstance, redis: Redis): void {
 
   // O1: 四网实时监控大屏
   app.get("/api/internal/ops/monitor", { preHandler: [opsOnly] }, async () => {
-    const channels = await prisma.channelConfig.findMany({ orderBy: [{ carrier: "asc" }, { isBackup: "asc" }] });
+    const channels = await prisma.channelConfig.findMany({ orderBy: [{ carrier: "asc" }, { isBackup: "asc" }, { id: "asc" }] });
     const sim = globalSandboxRegistry.getAll();
     const carriers: CarrierCode[] = ["CMCC", "CTCC", "CUCC", "CBN"];
     const metrics = carriers.map((c) => {
       const chs = channels.filter((ch) => ch.carrier === c);
-      const primary = chs.find((ch) => !ch.isBackup) ?? chs[0];
+      const primary = chs.find((ch) => !ch.isBackup && ch.driverMode === "DIRECT_API") ?? chs.find((ch) => !ch.isBackup) ?? chs[0];
       const backup = chs.find((ch) => ch.isBackup);
       const cSim = sim[c];
+      const isHealthy = !cSim.injectFault && (primary?.healthy ?? true);
       return {
         carrier: c,
-        tps: cSim.injectFault ? 0 : Math.round(5120 + (c === "CMCC" ? 680 : c === "CTCC" ? 240 : c === "CUCC" ? 180 : 40)),
+        tps: isHealthy ? Math.round(5120 + (c === "CMCC" ? 680 : c === "CTCC" ? 240 : c === "CUCC" ? 180 : 40)) : 0,
         targetTps: 5000,
         rttMs: primary?.lastRttMs ?? 45,
-        healthy: primary?.healthy ?? !cSim.injectFault,
-        activeChannel: primary?.healthy ? primary.name : (backup?.name ?? primary?.name ?? "无可用通道"),
-        usingBackup: Boolean(primary && !primary.healthy && backup),
+        healthy: isHealthy,
+        activeChannel: isHealthy ? (primary?.name ?? "主线") : (backup?.name ?? primary?.name ?? "无可用通道"),
+        usingBackup: Boolean(!isHealthy && backup),
         successRate: cSim.successRate,
         rcsRate: cSim.rcsRate,
       };

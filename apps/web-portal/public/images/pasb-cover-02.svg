@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 420" fill="none">
+  <defs>
+    <linearGradient id="c2" x1="0" y1="0" x2="800" y2="420" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0B2E59"/>
+      <stop offset="60%" stop-color="#154D7D"/>
+      <stop offset="100%" stop-color="#0F766E"/>
+    </linearGradient>
+  </defs>
+  <rect width="800" height="420" fill="url(#c2)"/>
+  <path d="M0 320 Q 220 250 430 300 T 800 260 L 800 420 L 0 420 Z" fill="#14B8A6" fill-opacity="0.18"/>
+  <path d="M0 360 Q 260 300 500 350 T 800 315 L 800 420 L 0 420 Z" fill="#0EA5E9" fill-opacity="0.22"/>
+  <rect x="48" y="54" width="170" height="32" rx="16" fill="#14B8A6" fill-opacity="0.25" stroke="#5EEAD4" stroke-width="1"/>
+  <text x="133" y="75" text-anchor="middle" fill="#CCFBF1" font-size="14" font-family="PingFang SC, Microsoft YaHei, sans-serif" font-weight="600">浙江省公安厅新闻中心</text>
+  <text x="48" y="156" fill="#FFFFFF" font-size="54" font-family="PingFang SC, Microsoft YaHei, sans-serif" font-weight="800" letter-spacing="3">平安时报</text>
+  <rect x="48" y="176" width="128" height="5" rx="2.5" fill="#2DD4BF"/>
+  <text x="48" y="226" fill="#ECFEFF" font-size="26" font-family="PingFang SC, Microsoft YaHei, sans-serif" font-weight="600">春运交通安全平安出行权威指南</text>
+  <text x="48" y="268" fill="#CCFBF1" font-size="17" font-family="PingFang SC, Microsoft YaHei, sans-serif">全省高速易拥堵路段预判 · 雨雾行车提示 · 交管便民点位</text>
+  <text x="48" y="366" fill="#99F6E4" font-size="14" font-family="PingFang SC, Microsoft YaHei, sans-serif">2027年第2期 · 星脉 5G 消息三级智能回落平台</text>
+</svg>
