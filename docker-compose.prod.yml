@@ -94,6 +94,12 @@ services:
       CHROME_EXECUTABLE_PATH: /usr/bin/chromium
       BROWSER_AGENT_HEADLESS: "true"
       CORS_ORIGIN: ${PUBLIC_BASE_URL:-https://xm5g.foreverkeo.com}
+      ZHIXUN_BASE_URL: ${ZHIXUN_BASE_URL:-http://116.62.175.109:9090}
+      ZHIXUN_APP_KEY: ${ZHIXUN_APP_KEY:-}
+      ZHIXUN_APP_CODE: ${ZHIXUN_APP_CODE:-}
+      ZHIXUN_APP_SECRET: ${ZHIXUN_APP_SECRET:-}
+      ZHIXUN_EXTEND: ${ZHIXUN_EXTEND:-}
+      ZHIXUN_ENABLED: ${ZHIXUN_ENABLED:-false}
     networks:
       - xingmai_prod_net
     healthcheck:

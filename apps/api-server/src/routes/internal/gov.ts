@@ -5,6 +5,8 @@ import {
   CreateOrUpdateIssueSchema,
   IssueApprovalActionSchema,
   calculateSmsLength,
+  detectCarrierByPrefix,
+  isValidChineseMobile,
   validateChatbotMenu,
   type CarrierCode,
   type FallbackMode,
@@ -18,6 +20,7 @@ import {
   computeIssueDedupHash,
   prisma,
   protectMobile,
+  sha256Hex,
 } from "@xingmai/database";
 import {
   GuardrailError,
@@ -31,6 +34,7 @@ import {
   runSixPointPrecheck,
   scheduleIssueCoolingDown,
 } from "@xingmai/dispatch-worker";
+import { uploadAssetBuffer } from "@xingmai/browser-agent";
 import { MockFourNetDriver, globalSandboxRegistry } from "@xingmai/channel-spi";
 import { requireRoles } from "../../plugins/auth2fa.js";
 import { getClientIp, writeAuditLog } from "../../plugins/auditLogger.js";
@@ -333,6 +337,304 @@ export function registerGovRoutes(app: FastifyInstance, redis: Redis, coolingQue
     });
   });
 
+  // 封面图素材上传（存入 SeaweedFS/MinIO S3，返回 /api/internal/assets/* 代理地址）
+  const ALLOWED_COVER_MIMES = new Set([
+    "image/jpeg",
+    "image/png",
+    "image/webp",
+    "image/gif",
+    "image/svg+xml",
+  ]);
+  const MAX_COVER_BYTES = 5 * 1024 * 1024;
+  const MAX_IMPORT_FILE_BYTES = 10 * 1024 * 1024;
+  const MAX_IMPORT_VALID_NUMBERS = 50000;
+
+  app.post("/api/internal/gov/media/upload", { preHandler: [canWrite] }, async (req, reply) => {
+    if (!req.isMultipart()) {
+      return reply.code(400).send({ error: "MULTIPART_REQUIRED", message: "请使用 multipart/form-data 上传图片文件" });
+    }
+    const part = await req.file({ limits: { fileSize: MAX_COVER_BYTES } });
+    if (!part) {
+      return reply.code(400).send({ error: "FILE_REQUIRED", message: "请选择要上传的封面图片" });
+    }
+    const contentType = (part.mimetype || "").toLowerCase();
+    if (!ALLOWED_COVER_MIMES.has(contentType)) {
+      return reply.code(400).send({
+        error: "UNSUPPORTED_MEDIA_TYPE",
+        message: "仅支持 JPG / PNG / WebP / GIF / SVG 格式封面图",
+      });
+    }
+    const buffer = await part.toBuffer();
+    if (part.file.truncated || buffer.length > MAX_COVER_BYTES) {
+      return reply.code(400).send({ error: "FILE_TOO_LARGE", message: "封面图大小不可超过 5MB" });
+    }
+    const sha256 = sha256Hex(buffer);
+    const safeName = (part.filename || "cover.png").replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 80);
+    const tenantId = req.authUser!.tenantId;
+    const uploaded = await uploadAssetBuffer({
+      key: `covers/${tenantId}/${sha256.slice(0, 16)}-${safeName}`,
+      body: buffer,
+      contentType,
+    });
+
+    await writeAuditLog({
+      tenantId,
+      userId: req.authUser!.id,
+      realName: req.authUser!.realName,
+      module: "COMPOSE",
+      action: "COVER_MEDIA_UPLOADED",
+      targetId: uploaded.key,
+      clientIp: getClientIp(req),
+      result: "SUCCESS",
+      detailJson: { fileName: part.filename, contentType, size: buffer.length, sha256 },
+    });
+
+    return {
+      mediaUrl: uploaded.proxyUrl,
+      fileName: part.filename,
+      contentType,
+      size: buffer.length,
+      sha256,
+    };
+  });
+
+  // 下载号码清单 CSV 模板（含 UTF-8 BOM 防 Excel 乱码）
+  app.get("/api/internal/gov/recipient-groups/template", { preHandler: [canRead] }, async (_req, reply) => {
+    const csv =
+      "\uFEFFmobile,remark\n" +
+      "13857100001,移动示例号码\n" +
+      "18957100002,电信示例号码\n" +
+      "18657100003,联通示例号码\n" +
+      "19257100004,广电192示例号码\n";
+    return reply
+      .header("Content-Type", "text/csv; charset=utf-8")
+      .header("Content-Disposition", 'attachment; filename="xingmai-recipient-template.csv"')
+      .send(csv);
+  });
+
+  // 查看发送组脱敏号码明细与四网分布（严禁返回明文或密文）
+  app.get("/api/internal/gov/recipient-groups/:id/members", { preHandler: [canRead] }, async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const group = await prisma.recipientGroup.findFirst({
+      where: { id, tenantId: req.authUser!.tenantId },
+    });
+    if (!group) {
+      return reply.code(404).send({ error: "GROUP_NOT_FOUND", message: "未找到该发送组" });
+    }
+    const [total, grouped, members] = await Promise.all([
+      prisma.recipientMember.count({ where: { groupId: id } }),
+      prisma.recipientMember.groupBy({
+        by: ["carrier"],
+        where: { groupId: id },
+        _count: { _all: true },
+      }),
+      prisma.recipientMember.findMany({
+        where: { groupId: id },
+        select: { id: true, mobileMask: true, carrier: true, createdAt: true },
+        orderBy: { createdAt: "desc" },
+        take: 50,
+      }),
+    ]);
+
+    const carrierBreakdown: Record<CarrierCode, number> = { CMCC: 0, CTCC: 0, CUCC: 0, CBN: 0 };
+    for (const row of grouped) {
+      carrierBreakdown[row.carrier] = row._count._all;
+    }
+
+    return { group, total, carrierBreakdown, members };
+  });
+
+  // 导入号码清单（支持 multipart .csv/.txt 上传或 JSON 文本粘贴，AES-128-GCM 加密 + HMAC 盲索引去重入库）
+  app.post("/api/internal/gov/recipient-groups/import", { preHandler: [canWrite] }, async (req, reply) => {
+    const tenantId = req.authUser!.tenantId;
+    let name = "";
+    let groupId = "";
+    let isTest = false;
+    const rawChunks: string[] = [];
+
+    if (req.isMultipart()) {
+      for await (const part of req.parts({ limits: { fileSize: MAX_IMPORT_FILE_BYTES } })) {
+        if (part.type === "file") {
+          const fname = (part.filename || "").toLowerCase();
+          if (fname && !fname.endsWith(".csv") && !fname.endsWith(".txt")) {
+            return reply.code(400).send({
+              error: "UNSUPPORTED_FILE",
+              message: "号码清单仅支持 .csv 或 .txt 文本文件",
+            });
+          }
+          const buf = await part.toBuffer();
+          if (part.file.truncated || buf.length > MAX_IMPORT_FILE_BYTES) {
+            return reply.code(400).send({ error: "FILE_TOO_LARGE", message: "号码清单文件不可超过 10MB" });
+          }
+          rawChunks.push(buf.toString("utf8"));
+        } else {
+          const val = String(part.value ?? "").trim();
+          if (part.fieldname === "name") name = val;
+          else if (part.fieldname === "groupId") groupId = val;
+          else if (part.fieldname === "isTest") isTest = val === "true" || val === "1";
+          else if (part.fieldname === "rawText" && val) rawChunks.push(val);
+        }
+      }
+    } else {
+      const body = (req.body ?? {}) as {
+        name?: string;
+        groupId?: string;
+        isTest?: boolean;
+        rawText?: string;
+      };
+      name = (body.name ?? "").trim();
+      groupId = (body.groupId ?? "").trim();
+      isTest = Boolean(body.isTest);
+      if (body.rawText) rawChunks.push(String(body.rawText));
+    }
+
+    const combined = rawChunks.join("\n").replace(/^\uFEFF/, "");
+    const lines = combined.split(/\r?\n/);
+
+    let totalCandidates = 0;
+    let invalidCount = 0;
+    const validMobiles: string[] = [];
+
+    for (const rawLine of lines) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      if (/^(mobile|phone|tel|手机号|手机号码|号码)([,;\t\s].*)?$/i.test(line)) {
+        continue;
+      }
+      const tokens = line
+        .split(/[,;\t\s]+/)
+        .map((t) => t.trim().replace(/^["']|["']$/g, ""))
+        .filter(Boolean);
+      if (tokens.length === 0) continue;
+
+      const lineValids = tokens.filter((tok) => isValidChineseMobile(tok));
+      if (lineValids.length > 0) {
+        for (let i = 0; i < tokens.length; i++) {
+          const tok = tokens[i];
+          if (isValidChineseMobile(tok)) {
+            totalCandidates++;
+            validMobiles.push(tok);
+          } else if (i > 0 && !/^1\d{6,}$/.test(tok)) {
+            // 忽略 CSV 行尾备注列（如 "13857100001,移动示例号码"）
+            continue;
+          } else {
+            totalCandidates++;
+            invalidCount++;
+          }
+        }
+      } else {
+        totalCandidates++;
+        invalidCount++;
+      }
+    }
+
+    if (validMobiles.length === 0) {
+      return reply.code(400).send({
+        error: "NO_VALID_MOBILES",
+        message: "未解析出有效的 11 位中国大陆手机号，请检查文件内容或格式",
+      });
+    }
+    if (validMobiles.length > MAX_IMPORT_VALID_NUMBERS) {
+      return reply.code(400).send({
+        error: "TOO_MANY_MOBILES",
+        message: `单次导入最多支持 ${MAX_IMPORT_VALID_NUMBERS} 个有效号码`,
+      });
+    }
+
+    let targetGroup = null;
+    if (groupId) {
+      targetGroup = await prisma.recipientGroup.findFirst({
+        where: { id: groupId, tenantId },
+      });
+      if (!targetGroup) {
+        return reply.code(404).send({ error: "GROUP_NOT_FOUND", message: "目标发送组不存在" });
+      }
+    } else {
+      if (!name) {
+        return reply.code(400).send({ error: "GROUP_NAME_REQUIRED", message: "新建发送组必须填写组名称" });
+      }
+      targetGroup = await prisma.recipientGroup.create({
+        data: { tenantId, name, isTest, totalCnt: 0 },
+      });
+    }
+
+    const seenHashes = new Set<string>();
+    const carrierBreakdown: Record<CarrierCode, number> = { CMCC: 0, CTCC: 0, CUCC: 0, CBN: 0 };
+    const toInsert: Array<{
+      groupId: string;
+      mobileHash: string;
+      mobileEnc: string;
+      mobileMask: string;
+      carrier: CarrierCode;
+    }> = [];
+
+    for (const mobile of validMobiles) {
+      const p = protectMobile(mobile);
+      if (seenHashes.has(p.mobileHash)) continue;
+      seenHashes.add(p.mobileHash);
+      const carrier = detectCarrierByPrefix(mobile) ?? "CMCC";
+      carrierBreakdown[carrier]++;
+      toInsert.push({
+        groupId: targetGroup.id,
+        mobileHash: p.mobileHash,
+        mobileEnc: p.mobileEnc,
+        mobileMask: p.mobileMask,
+        carrier,
+      });
+    }
+
+    let validAdded = 0;
+    const CHUNK_SIZE = 1000;
+    for (let i = 0; i < toInsert.length; i += CHUNK_SIZE) {
+      const chunk = toInsert.slice(i, i + CHUNK_SIZE);
+      const res = await prisma.recipientMember.createMany({
+        data: chunk,
+        skipDuplicates: true,
+      });
+      validAdded += res.count;
+    }
+
+    const totalCnt = await prisma.recipientMember.count({ where: { groupId: targetGroup.id } });
+    const updatedGroup = await prisma.recipientGroup.update({
+      where: { id: targetGroup.id },
+      data: { totalCnt },
+    });
+
+    const duplicatesSkipped = Math.max(0, validMobiles.length - validAdded);
+
+    await writeAuditLog({
+      tenantId,
+      userId: req.authUser!.id,
+      realName: req.authUser!.realName,
+      module: "AUDIENCE",
+      action: "RECIPIENT_GROUP_IMPORTED",
+      targetId: updatedGroup.id,
+      clientIp: getClientIp(req),
+      result: "SUCCESS",
+      detailJson: {
+        groupName: updatedGroup.name,
+        isTest: updatedGroup.isTest,
+        validAdded,
+        duplicatesSkipped,
+        invalidCount,
+        carrierBreakdown,
+        totalCnt,
+      },
+    });
+
+    return {
+      group: updatedGroup,
+      summary: {
+        totalCandidates,
+        validParsed: validMobiles.length,
+        validAdded,
+        duplicatesSkipped,
+        invalidCount,
+        carrierBreakdown,
+      },
+    };
+  });
+
   app.get("/api/internal/gov/issues", { preHandler: [canRead] }, async (req) => {
     const issues = await prisma.newsIssue.findMany({
       where: { tenantId: req.authUser!.tenantId },
@@ -543,6 +845,16 @@ export function registerGovRoutes(app: FastifyInstance, redis: Redis, coolingQue
     const targetUrl = d.targetUrl ?? existing.targetUrl;
     const shortUrl = d.shortUrl ?? existing.shortUrl;
     const smsFallbackText = d.smsFallbackText ?? existing.smsFallbackText;
+    const nextCoverMediaUrl = d.coverMediaUrl ?? existing.coverMediaUrl;
+
+    let nextCardPayload: any = d.cardPayloadJson ?? existing.cardPayloadJson;
+    if (d.coverMediaUrl && nextCardPayload && typeof nextCardPayload === "object") {
+      const cloned = { ...nextCardPayload };
+      if (Array.isArray(cloned.cards) && cloned.cards.length > 0 && cloned.cards[0] && typeof cloned.cards[0] === "object") {
+        cloned.cards = [{ ...cloned.cards[0], mediaUrl: nextCoverMediaUrl }, ...cloned.cards.slice(1)];
+      }
+      nextCardPayload = cloned;
+    }
 
     const precheck = await runSixPointPrecheck({
       tenantId: existing.tenantId,
@@ -552,7 +864,7 @@ export function registerGovRoutes(app: FastifyInstance, redis: Redis, coolingQue
       targetUrl,
       shortUrl,
       smsFallbackText,
-      cardPayloadJson: d.cardPayloadJson ?? (existing.cardPayloadJson as any),
+      cardPayloadJson: nextCardPayload,
       targetCount,
     });
 
@@ -561,10 +873,10 @@ export function registerGovRoutes(app: FastifyInstance, redis: Redis, coolingQue
       data: {
         title,
         summary,
-        coverMediaUrl: d.coverMediaUrl ?? existing.coverMediaUrl,
+        coverMediaUrl: nextCoverMediaUrl,
         targetUrl,
         shortUrl,
-        cardPayloadJson: (d.cardPayloadJson ?? existing.cardPayloadJson) as any,
+        cardPayloadJson: nextCardPayload,
         fallbackMode: d.fallbackMode ?? existing.fallbackMode,
         smsFallbackText,
         recipientGroupId,

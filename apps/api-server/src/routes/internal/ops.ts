@@ -1,7 +1,7 @@
 import type { FastifyInstance } from "fastify";
 import type { Redis } from "ioredis";
-import { ChannelConfigUpsertSchema, type CarrierCode, type UserRole } from "@xingmai/shared-types";
-import { prisma, protectMobile, sha256Hex } from "@xingmai/database";
+import { ChannelConfigUpsertSchema, isValidChineseMobile, type CarrierCode, type UserRole } from "@xingmai/shared-types";
+import { encryptAes128Gcm, prisma, protectMobile, sha256Hex } from "@xingmai/database";
 import {
   applyDomHealingDecision,
   resumeHitlBrowserJob,
@@ -11,6 +11,14 @@ import { globalSandboxRegistry } from "@xingmai/channel-spi";
 import { SSE_CHANNEL } from "@xingmai/dispatch-worker";
 import { requireRoles } from "../../plugins/auth2fa.js";
 import { getClientIp, writeAuditLog } from "../../plugins/auditLogger.js";
+import {
+  DEFAULT_ZHIXUN_ENDPOINT,
+  ZHIXUN_CHANNEL_ID,
+  createZhixunDriverFromConfig,
+  loadZhixunRuntimeConfig,
+  processZhixunMo,
+  processZhixunReports,
+} from "../callbacks/zhixun.js";
 
 const OPS_ROLES: UserRole[] = ["OPS_ADMIN", "SEC_ADMIN"];
 const AUDIT_READ_ROLES: UserRole[] = ["OPS_ADMIN", "SEC_ADMIN", "AUDITOR"];
@@ -331,5 +339,211 @@ export function registerOpsRoutes(app: FastifyInstance, redis: Redis): void {
       summary: { parentCount, auditCount, memberCount },
       note: "已生成加密返还清单（AES-256 归档摘要）与不可逆销毁确认书（演示模式不执行真实物理删库）。",
     };
+  });
+
+  // O2+: 智讯三网文本短信兜底通道（HTTP API 真实接入）
+  app.get("/api/internal/ops/zhixun/status", { preHandler: [opsOnly] }, async (req) => {
+    const cfg = await loadZhixunRuntimeConfig();
+    const q = (req.query ?? {}) as { probe?: string };
+    const publicBase = (process.env.PUBLIC_BASE_URL || "https://xm5g.foreverkeo.com").replace(/\/$/, "");
+    let probe: { healthy: boolean; balance?: number; balanceTime?: string; rttMs?: number; error?: string } | undefined;
+
+    if (q.probe === "1" && cfg.configured) {
+      const start = Date.now();
+      try {
+        const { driver } = await createZhixunDriverFromConfig();
+        const bal = await driver.queryBalance();
+        const rttMs = Date.now() - start;
+        await prisma.channelConfig.updateMany({
+          where: { id: ZHIXUN_CHANNEL_ID },
+          data: { healthy: true, lastRttMs: rttMs },
+        });
+        probe = { healthy: true, balance: bal.balance, balanceTime: bal.balanceTime, rttMs };
+      } catch (err) {
+        const rttMs = Date.now() - start;
+        await prisma.channelConfig.updateMany({
+          where: { id: ZHIXUN_CHANNEL_ID },
+          data: { healthy: false, lastRttMs: rttMs },
+        });
+        probe = {
+          healthy: false,
+          rttMs,
+          error: err instanceof Error ? err.message : "智讯连通性检测失败",
+        };
+      }
+    }
+
+    return {
+      configured: cfg.configured,
+      enabled: cfg.enabled,
+      source: cfg.source,
+      endpointUrl: cfg.endpointUrl,
+      appkeyMasked: cfg.appkeyMasked,
+      appcode: cfg.appcode,
+      extend: cfg.extend,
+      callbackReportUrl: `${publicBase}/api/callbacks/zhixun/report`,
+      callbackMoUrl: `${publicBase}/api/callbacks/zhixun/mo`,
+      ...(probe ? { probe } : {}),
+    };
+  });
+
+  app.put("/api/internal/ops/zhixun/config", { preHandler: [opsOnly] }, async (req, reply) => {
+    const body = (req.body ?? {}) as {
+      endpointUrl?: string;
+      appkey?: string;
+      appcode?: string;
+      appsecret?: string;
+      extend?: string;
+      enabled?: boolean;
+    };
+
+    const existing = await loadZhixunRuntimeConfig();
+    const endpointUrl = (body.endpointUrl?.trim() || existing.endpointUrl || DEFAULT_ZHIXUN_ENDPOINT).replace(/\/$/, "");
+    const appkey = body.appkey?.trim() || existing.creds?.appkey || "";
+    const appcode = body.appcode?.trim() || existing.creds?.appcode || "";
+    const appsecret = body.appsecret?.trim() || existing.creds?.appsecret || "";
+    const extend = body.extend !== undefined ? body.extend.trim() : existing.extend;
+    const enabled = body.enabled !== undefined ? Boolean(body.enabled) : existing.enabled;
+
+    if (!/^https?:\/\//i.test(endpointUrl)) {
+      return reply.code(400).send({ error: "INVALID_ENDPOINT", message: "接口地址必须以 http:// 或 https:// 开头" });
+    }
+    if (!appkey || !appcode || !appsecret) {
+      return reply.code(400).send({
+        error: "CREDENTIALS_REQUIRED",
+        message: "首次配置必须完整填写 appkey、appcode 与 appsecret",
+      });
+    }
+    if (extend && !/^\d+$/.test(extend)) {
+      return reply.code(400).send({ error: "INVALID_EXTEND", message: "扩展号 extend 必须为纯数字" });
+    }
+
+    const credEnc = encryptAes128Gcm(JSON.stringify({ appkey, appcode, appsecret, extend }));
+    await prisma.channelConfig.upsert({
+      where: { id: ZHIXUN_CHANNEL_ID },
+      update: {
+        endpointUrl,
+        credEnc,
+        enabled,
+      },
+      create: {
+        id: ZHIXUN_CHANNEL_ID,
+        name: "智讯三网文本短信兜底通道（HTTP API）",
+        carrier: "CMCC",
+        driverMode: "AGGREGATOR_API",
+        supportedFormats: ["SMS_TEXT"],
+        endpointUrl,
+        credEnc,
+        maxTps: 1000,
+        weight: 80,
+        isBackup: true,
+        enabled,
+        healthy: false,
+      },
+    });
+
+    await writeAuditLog({
+      tenantId: req.authUser!.tenantId,
+      userId: req.authUser!.id,
+      realName: req.authUser!.realName,
+      module: "CHANNEL",
+      action: "ZHIXUN_CONFIG_UPDATED",
+      targetId: ZHIXUN_CHANNEL_ID,
+      clientIp: getClientIp(req),
+      result: "SUCCESS",
+      detailJson: { endpointUrl, appcode, extend, enabled },
+    });
+
+    const fresh = await loadZhixunRuntimeConfig();
+    const publicBase = (process.env.PUBLIC_BASE_URL || "https://xm5g.foreverkeo.com").replace(/\/$/, "");
+    return {
+      configured: fresh.configured,
+      enabled: fresh.enabled,
+      source: fresh.source,
+      endpointUrl: fresh.endpointUrl,
+      appkeyMasked: fresh.appkeyMasked,
+      appcode: fresh.appcode,
+      extend: fresh.extend,
+      callbackReportUrl: `${publicBase}/api/callbacks/zhixun/report`,
+      callbackMoUrl: `${publicBase}/api/callbacks/zhixun/mo`,
+    };
+  });
+
+  app.post("/api/internal/ops/zhixun/test-sms", { preHandler: [opsOnly] }, async (req, reply) => {
+    const body = (req.body ?? {}) as { mobile?: string; msg?: string };
+    const mobile = (body.mobile ?? "").trim();
+    const msg = (body.msg ?? "").trim();
+    if (!isValidChineseMobile(mobile)) {
+      return reply.code(400).send({ error: "INVALID_MOBILE", message: "请输入合法的 11 位中国大陆手机号" });
+    }
+    if (!msg) {
+      return reply.code(400).send({ error: "MSG_REQUIRED", message: "测试短信内容不能为空（需含已报备【签名】）" });
+    }
+
+    const { driver } = await createZhixunDriverFromConfig();
+    const batchRef = `ZXTEST-${Date.now()}`;
+    const parentMsgId = `PM-${batchRef}`;
+    const res = await driver.sendBatch({
+      batchId: batchRef,
+      issueId: "OPS_TEST",
+      chatbotUri: "sip:zhixun_sms_test",
+      format: "SMS_TEXT",
+      smsFallbackText: msg,
+      rcsTimeoutSeconds: 0,
+      items: [{ parentMsgId, mobile }],
+    });
+    const uid = res.msgIdMap[parentMsgId] ?? "";
+    const p = protectMobile(mobile);
+
+    await writeAuditLog({
+      tenantId: req.authUser!.tenantId,
+      userId: req.authUser!.id,
+      realName: req.authUser!.realName,
+      module: "CHANNEL",
+      action: "ZHIXUN_TEST_SMS_SENT",
+      targetId: ZHIXUN_CHANNEL_ID,
+      clientIp: getClientIp(req),
+      result: "SUCCESS",
+      detailJson: { mobileMask: p.mobileMask, uid, batchRef },
+    });
+
+    return { ok: true, uid, mobileMask: p.mobileMask, batchRef };
+  });
+
+  app.post("/api/internal/ops/zhixun/pull-reports", { preHandler: [opsOnly] }, async (req) => {
+    const { driver } = await createZhixunDriverFromConfig();
+    const receipts = await driver.pullReports(200);
+    if (receipts.length === 0) {
+      return { total: 0, matched: 0, delivered: 0 };
+    }
+    const rawLike = receipts.map((r) => ({
+      uid: r.upstreamMsgId,
+      phone: r.mobile,
+      status: r.stdErrCode === "DELIVRD" ? "0" : "2",
+      desc: r.rawErrCode,
+      report_time: r.receiptAt.toISOString(),
+    }));
+    return processZhixunReports(redis, rawLike, {
+      clientIp: getClientIp(req),
+      tenantId: req.authUser!.tenantId,
+    });
+  });
+
+  app.post("/api/internal/ops/zhixun/pull-mo", { preHandler: [opsOnly] }, async (req) => {
+    const { driver } = await createZhixunDriverFromConfig();
+    const mos = await driver.pullMo(200);
+    if (mos.length === 0) {
+      return { total: 0, unsubscribed: 0 };
+    }
+    const rawLike = mos.map((m) => ({
+      appkey: m.appkey,
+      phone: m.phone,
+      msg: m.msg,
+      extend: m.extend,
+      deliver_time: m.deliverTime,
+    }));
+    return processZhixunMo(rawLike, req.authUser!.tenantId, {
+      clientIp: getClientIp(req),
+    });
   });
 }

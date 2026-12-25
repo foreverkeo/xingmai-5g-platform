@@ -32,7 +32,12 @@ export function ipMatchesCidr(ip: string, cidr: string): boolean {
 }
 
 export async function ipWhitelistGuard(req: FastifyRequest, reply: FastifyReply): Promise<void> {
-  if (req.url === "/health" || req.url.startsWith("/docs") || req.url.startsWith("/api/internal/assets")) {
+  if (
+    req.url === "/health" ||
+    req.url.startsWith("/docs") ||
+    req.url.startsWith("/api/internal/assets") ||
+    req.url.startsWith("/api/callbacks/")
+  ) {
     return;
   }
   const clientIp = getClientIp(req);

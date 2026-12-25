@@ -1,6 +1,6 @@
 import supertest from "supertest";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { prisma } from "@xingmai/database";
+import { prisma, protectMobile } from "@xingmai/database";
 import { DEMO_APP_KEY, DEMO_APP_SECRET, buildApiApp, computeHmacSignature } from "./index.js";
 
 describe("Phase 4：Fastify 5 API、HMAC 防重放、RBAC 隔离、三审三校与融合报表", () => {
@@ -11,6 +11,9 @@ describe("Phase 4：Fastify 5 API、HMAC 防重放、RBAC 隔离、三审三校�
   let approverToken = "";
   let opsToken = "";
   let createdIssueId = "";
+  const createdGroupIds: string[] = [];
+  const createdParentIds: string[] = [];
+  const createdTdMobile = "13857199876";
 
   beforeAll(async () => {
     const built = await buildApiApp();
@@ -36,6 +39,22 @@ describe("Phase 4：Fastify 5 API、HMAC 防重放、RBAC 隔离、三审三校�
       await prisma.issueApproval.deleteMany({ where: { issueId: createdIssueId } });
       await prisma.newsIssue.deleteMany({ where: { id: createdIssueId } });
     }
+    if (createdGroupIds.length > 0) {
+      await prisma.recipientMember.deleteMany({ where: { groupId: { in: createdGroupIds } } });
+      await prisma.recipientGroup.deleteMany({ where: { id: { in: createdGroupIds } } });
+    }
+    if (createdParentIds.length > 0) {
+      await prisma.msgChildAttempt.deleteMany({ where: { parentMsgId: { in: createdParentIds } } });
+      await prisma.msgParentTask.deleteMany({ where: { parentMsgId: { in: createdParentIds } } });
+    }
+    await prisma.blacklist.deleteMany({
+      where: {
+        tenantId: "tenant_zj_gat_2027",
+        mobileHash: protectMobile(createdTdMobile).mobileHash,
+        scope: "TENANT",
+      },
+    });
+    await prisma.channelConfig.deleteMany({ where: { id: "ch_zhixun_sms_fallback" } });
     await closeApp();
     await prisma.$disconnect();
   });
@@ -206,5 +225,185 @@ describe("Phase 4：Fastify 5 API、HMAC 防重放、RBAC 隔离、三审三校�
     expect(trace.status).toBe(200);
     expect(trace.body.found).toBe(true);
     expect(trace.body.record.attempts.length).toBeGreaterThanOrEqual(1);
+  });
+
+  it("封面图上传应写入 S3/SeaweedFS 并可通过代理地址读取 PNG", async () => {
+    const pngBase64 =
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+    const pngBuffer = Buffer.from(pngBase64, "base64");
+
+    const upRes = await agent
+      .post("/api/internal/gov/media/upload")
+      .set("Authorization", `Bearer ${editorToken}`)
+      .attach("file", pngBuffer, { filename: "test-cover.png", contentType: "image/png" });
+
+    expect(upRes.status).toBe(200);
+    expect(upRes.body.mediaUrl).toMatch(/^\/api\/internal\/assets\//);
+    expect(upRes.body.contentType).toBe("image/png");
+
+    const assetRes = await agent.get(upRes.body.mediaUrl);
+    expect(assetRes.status).toBe(200);
+    expect(assetRes.headers["content-type"]).toContain("image/png");
+  });
+
+  it("发送组模板下载、JSON 粘贴与 CSV 上传导入及脱敏明细校验", async () => {
+    const tplRes = await agent
+      .get("/api/internal/gov/recipient-groups/template")
+      .set("Authorization", `Bearer ${editorToken}`);
+    expect(tplRes.status).toBe(200);
+    expect(tplRes.text).toContain("mobile,remark");
+
+    // 1. JSON 粘贴导入（含重复、备注与非法行）
+    const jsonRes = await agent
+      .post("/api/internal/gov/recipient-groups/import")
+      .set("Authorization", `Bearer ${editorToken}`)
+      .send({
+        name: `测试粘贴组-${Date.now()}`,
+        rawText: "13857111001\n18957111002\n13857111001\ninvalid_num\n19257111003",
+      });
+    expect(jsonRes.status).toBe(200);
+    const gid = jsonRes.body.group.id as string;
+    createdGroupIds.push(gid);
+    expect(jsonRes.body.group.totalCnt).toBe(3);
+    expect(jsonRes.body.summary.validAdded).toBe(3);
+    expect(jsonRes.body.summary.duplicatesSkipped).toBe(1);
+    expect(jsonRes.body.summary.invalidCount).toBe(1);
+    expect(jsonRes.body.summary.carrierBreakdown.CMCC).toBe(1);
+    expect(jsonRes.body.summary.carrierBreakdown.CTCC).toBe(1);
+    expect(jsonRes.body.summary.carrierBreakdown.CBN).toBe(1);
+
+    // 2. Multipart CSV 上传追加（含表头、备注列、重复号与联通号）
+    const csvBuf = Buffer.from(
+      "\uFEFFmobile,remark\n13857111001,重复移动\n18657111004,联通新号\nbadphone,备注\n",
+      "utf8"
+    );
+    const csvRes = await agent
+      .post("/api/internal/gov/recipient-groups/import")
+      .set("Authorization", `Bearer ${editorToken}`)
+      .field("groupId", gid)
+      .attach("file", csvBuf, { filename: "audience.csv", contentType: "text/csv" });
+    expect(csvRes.status).toBe(200);
+    expect(csvRes.body.group.totalCnt).toBe(4);
+    expect(csvRes.body.summary.validAdded).toBe(1);
+    expect(csvRes.body.summary.duplicatesSkipped).toBe(1);
+    expect(csvRes.body.summary.invalidCount).toBe(1);
+
+    // 3. 明细接口仅返回脱敏手机号
+    const memRes = await agent
+      .get(`/api/internal/gov/recipient-groups/${gid}/members`)
+      .set("Authorization", `Bearer ${editorToken}`);
+    expect(memRes.status).toBe(200);
+    expect(memRes.body.total).toBe(4);
+    expect(memRes.body.members.every((m: any) => m.mobileMask.includes("****"))).toBe(true);
+    expect(memRes.body.members.every((m: any) => m.mobileEnc === undefined)).toBe(true);
+  });
+
+  it("智讯回调 /api/callbacks/zhixun/report 与 /mo 应更新母子单并自动拉黑 TD 号码", async () => {
+    const parentMsgId = `PM-ZX-CB-${Date.now()}`;
+    const uid = `zxuid${Date.now()}`;
+    const p = protectMobile("13857199875");
+    createdParentIds.push(parentMsgId);
+
+    await prisma.msgParentTask.create({
+      data: {
+        parentMsgId,
+        tenantId: "tenant_zj_gat_2027",
+        issueId: "issue_2027_001",
+        batchId: "B-ZX-CB",
+        mobileHash: p.mobileHash,
+        mobileEnc: p.mobileEnc,
+        mobileMask: p.mobileMask,
+        carrier: "CMCC",
+        fallbackMode: "MODE_A",
+        finalStatus: "PENDING",
+        billCount: 0,
+      },
+    });
+    await prisma.msgChildAttempt.create({
+      data: {
+        parentMsgId,
+        attemptNo: 1,
+        channelFormat: "SMS_TEXT",
+        driverMode: "AGGREGATOR_API",
+        channelConfigId: "ch_zhixun_sms_fallback",
+        upstreamMsgId: uid,
+        sendStatus: "ACCEPTED",
+      },
+    });
+
+    const reportRes = await agent
+      .post("/api/callbacks/zhixun/report")
+      .send([
+        {
+          appkey: "testkey",
+          desc: "DELIVRD",
+          phone: "13857199875",
+          report_time: "2026-12-25 10:00:00",
+          status: "0",
+          uid,
+        },
+      ]);
+    expect(reportRes.status).toBe(200);
+    expect(reportRes.body).toEqual({ code: "00000" });
+
+    const parent = await prisma.msgParentTask.findUniqueOrThrow({ where: { parentMsgId } });
+    expect(parent.finalStatus).toBe("DELIVRD");
+    expect(parent.finalChannel).toBe("SMS_TEXT");
+    expect(parent.billCount).toBe(1);
+
+    const moRes = await agent
+      .post("/api/callbacks/zhixun/mo")
+      .send([
+        {
+          appkey: "testkey",
+          deliver_time: "2026-12-25 10:05:00",
+          extend: "001",
+          msg: "TD",
+          phone: createdTdMobile,
+        },
+      ]);
+    expect(moRes.status).toBe(200);
+    expect(moRes.body).toEqual({ code: "00000" });
+
+    const bl = await prisma.blacklist.findFirst({
+      where: {
+        tenantId: "tenant_zj_gat_2027",
+        mobileHash: protectMobile(createdTdMobile).mobileHash,
+        scope: "TENANT",
+      },
+    });
+    expect(bl?.source).toBe("USER_TD");
+  });
+
+  it("运维端智讯通道加密配置接口应保存密文且 GET 永不回显 appsecret", async () => {
+    const putRes = await agent
+      .put("/api/internal/ops/zhixun/config")
+      .set("Authorization", `Bearer ${opsToken}`)
+      .send({
+        endpointUrl: "http://116.62.175.109:9090",
+        appkey: "zx_demo_appkey_123",
+        appcode: "zx_code_01",
+        appsecret: "super_secret_never_return",
+        extend: "001",
+        enabled: true,
+      });
+    expect(putRes.status).toBe(200);
+    expect(putRes.body.configured).toBe(true);
+    expect(putRes.body.enabled).toBe(true);
+    expect(putRes.body.appsecret).toBeUndefined();
+    expect(JSON.stringify(putRes.body)).not.toContain("super_secret_never_return");
+
+    const getRes = await agent
+      .get("/api/internal/ops/zhixun/status")
+      .set("Authorization", `Bearer ${opsToken}`);
+    expect(getRes.status).toBe(200);
+    expect(getRes.body.configured).toBe(true);
+    expect(getRes.body.source).toBe("db");
+    expect(getRes.body.appkeyMasked).toContain("****");
+    expect(JSON.stringify(getRes.body)).not.toContain("super_secret_never_return");
+
+    const dbRow = await prisma.channelConfig.findUniqueOrThrow({ where: { id: "ch_zhixun_sms_fallback" } });
+    expect(dbRow.credEnc).toBeTruthy();
+    expect(dbRow.credEnc).not.toContain("super_secret_never_return");
   });
 });

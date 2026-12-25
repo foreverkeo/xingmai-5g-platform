@@ -1,10 +1,22 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useForm } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { z } from "zod";
-import { Copy, Sparkles, Send, Lock, CheckCircle2, ShieldAlert } from "lucide-react";
+import {
+  Copy,
+  Sparkles,
+  Send,
+  Lock,
+  CheckCircle2,
+  ShieldAlert,
+  Upload,
+  Users,
+  Download,
+  X,
+  Eye,
+} from "lucide-react";
 import { calculateSmsLength, FALLBACK_MODE_LABELS, type FallbackMode, type PrecheckSnapshot } from "@xingmai/shared-types";
 import { WorkspaceShell } from "@/components/layout/WorkspaceShell";
 import { PhonePreviewer } from "@/components/phone-preview/PhonePreviewer";
@@ -27,6 +39,11 @@ const ComposeSchema = z.object({
 
 type ComposeValues = z.infer<typeof ComposeSchema>;
 
+const PRESET_COVERS = [
+  { url: "/images/pasb-cover-01.svg", label: "冬季反诈守护行动海报" },
+  { url: "/images/pasb-cover-02.svg", label: "春运交通安全出行海报" },
+];
+
 export default function GovComposePage() {
   const [issues, setIssues] = useState<any[]>([]);
   const [groups, setGroups] = useState<any[]>([]);
@@ -34,6 +51,25 @@ export default function GovComposePage() {
   const [precheck, setPrecheck] = useState<PrecheckSnapshot | null>(null);
   const [msg, setMsg] = useState<{ text: string; tone: "ok" | "err" } | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
+
+  const [customCovers, setCustomCovers] = useState<Array<{ url: string; label: string }>>([]);
+  const [uploadingCover, setUploadingCover] = useState(false);
+  const coverFileRef = useRef<HTMLInputElement | null>(null);
+
+  const [importOpen, setImportOpen] = useState(false);
+  const [importMode, setImportMode] = useState<"new" | "append">("new");
+  const [importName, setImportName] = useState("");
+  const [importIsTest, setImportIsTest] = useState(false);
+  const [importTargetGroupId, setImportTargetGroupId] = useState("");
+  const [importFile, setImportFile] = useState<File | null>(null);
+  const [importRawText, setImportRawText] = useState("");
+  const [importResult, setImportResult] = useState<any | null>(null);
+  const [importErr, setImportErr] = useState<string | null>(null);
+  const [importing, setImporting] = useState(false);
+
+  const [membersOpen, setMembersOpen] = useState(false);
+  const [membersData, setMembersData] = useState<any | null>(null);
+  const [membersLoading, setMembersLoading] = useState(false);
 
   const form = useForm<ComposeValues>({
     resolver: zodResolver(ComposeSchema),
@@ -57,9 +93,15 @@ export default function GovComposePage() {
     shortUrl: watched.shortUrl || "",
   });
 
+  function ensureCustomCover(url: string, label?: string) {
+    if (!url || PRESET_COVERS.some((c) => c.url === url)) return;
+    setCustomCovers((prev) => (prev.some((c) => c.url === url) ? prev : [{ url, label: label ?? "已上传封面图" }, ...prev]));
+  }
+
   function loadIssueIntoForm(issue: any) {
     setActiveIssue(issue);
     setPrecheck(issue.precheckJson as PrecheckSnapshot);
+    ensureCustomCover(issue.coverMediaUrl);
     form.reset({
       title: issue.title,
       summary: issue.summary,
@@ -80,12 +122,108 @@ export default function GovComposePage() {
     ]);
     setIssues(iss);
     setGroups(grp);
+    if (!importTargetGroupId && grp.length > 0) {
+      setImportTargetGroupId(grp[0].id);
+    }
     const pick = iss.find((i) => i.status === "DRAFT" || i.status === "TEST_VERIFIED") ?? iss[0];
     if (pick && !activeIssue) {
       loadIssueIntoForm(pick);
     } else if (activeIssue) {
       const updated = iss.find((i) => i.id === activeIssue.id);
       if (updated) loadIssueIntoForm(updated);
+    }
+  }
+
+  async function handleCoverUpload(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setUploadingCover(true);
+    setMsg(null);
+    try {
+      const fd = new FormData();
+      fd.append("file", file);
+      const res = await apiFetch<{ mediaUrl: string; fileName: string; size: number }>(
+        "/api/internal/gov/media/upload",
+        { method: "POST", body: fd }
+      );
+      ensureCustomCover(res.mediaUrl, `上传：${res.fileName || file.name}`);
+      form.setValue("coverMediaUrl", res.mediaUrl, { shouldDirty: true });
+      setMsg({
+        text: `封面图已上传（${res.fileName || file.name}，${Math.max(1, Math.round(res.size / 1024))} KB），右侧模拟器已实时预览！记得点击“保存并重跑 6 项体检”。`,
+        tone: "ok",
+      });
+    } catch (err: any) {
+      setMsg({ text: err.message, tone: "err" });
+    } finally {
+      setUploadingCover(false);
+      if (coverFileRef.current) coverFileRef.current.value = "";
+    }
+  }
+
+  async function handleImportAudience(e: React.FormEvent) {
+    e.preventDefault();
+    setImporting(true);
+    setImportErr(null);
+    setImportResult(null);
+    try {
+      let res: any;
+      if (importFile) {
+        const fd = new FormData();
+        if (importMode === "append") {
+          fd.append("groupId", importTargetGroupId);
+        } else {
+          fd.append("name", importName.trim());
+          fd.append("isTest", String(importIsTest));
+        }
+        if (importRawText.trim()) fd.append("rawText", importRawText);
+        fd.append("file", importFile);
+        res = await apiFetch("/api/internal/gov/recipient-groups/import", {
+          method: "POST",
+          body: fd,
+        });
+      } else {
+        res = await apiFetch("/api/internal/gov/recipient-groups/import", {
+          method: "POST",
+          body: JSON.stringify(
+            importMode === "append"
+              ? { groupId: importTargetGroupId, rawText: importRawText }
+              : { name: importName.trim(), isTest: importIsTest, rawText: importRawText }
+          ),
+        });
+      }
+      setImportResult(res);
+      setImportFile(null);
+      setImportRawText("");
+      const latestGroups = await apiFetch<any[]>("/api/internal/gov/recipient-groups");
+      setGroups(latestGroups);
+      if (res?.group && !res.group.isTest) {
+        form.setValue("recipientGroupId", res.group.id, { shouldDirty: true });
+      }
+      setMsg({
+        text: `号码清单导入完成：发送组「${res.group.name}」新增 ${res.summary.validAdded} 条，当前总计 ${res.group.totalCnt} 条。`,
+        tone: "ok",
+      });
+    } catch (err: any) {
+      setImportErr(err.message);
+    } finally {
+      setImporting(false);
+    }
+  }
+
+  async function handleViewMembers() {
+    const gid = form.getValues("recipientGroupId");
+    if (!gid) return;
+    setMembersOpen(true);
+    setMembersLoading(true);
+    setMembersData(null);
+    try {
+      const data = await apiFetch(`/api/internal/gov/recipient-groups/${gid}/members`);
+      setMembersData(data);
+    } catch (err: any) {
+      setMsg({ text: err.message, tone: "err" });
+      setMembersOpen(false);
+    } finally {
+      setMembersLoading(false);
     }
   }
 
@@ -250,18 +388,79 @@ export default function GovComposePage() {
                     <Textarea {...form.register("summary")} rows={3} />
                   </div>
                   <div className="grid gap-3 sm:grid-cols-2">
-                    <div>
-                      <label className="mb-1 block text-xs font-medium">封面图素材</label>
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between">
+                        <label className="text-xs font-medium">封面图素材</label>
+                        <button
+                          type="button"
+                          onClick={() => coverFileRef.current?.click()}
+                          disabled={uploadingCover}
+                          className="inline-flex items-center gap-1 text-[11px] font-medium text-gov-navy hover:underline disabled:opacity-50"
+                        >
+                          <Upload className="h-3 w-3" /> {uploadingCover ? "上传中..." : "上传封面"}
+                        </button>
+                      </div>
+                      <input
+                        ref={coverFileRef}
+                        type="file"
+                        accept="image/jpeg,image/png,image/webp,image/gif,image/svg+xml"
+                        className="hidden"
+                        onChange={handleCoverUpload}
+                      />
                       <select
                         className="flex h-9 w-full rounded-md border border-input bg-background px-3 text-sm"
                         {...form.register("coverMediaUrl")}
                       >
-                        <option value="/images/pasb-cover-01.svg">冬季反诈守护行动海报</option>
-                        <option value="/images/pasb-cover-02.svg">春运交通安全出行海报</option>
+                        {PRESET_COVERS.map((c) => (
+                          <option key={c.url} value={c.url}>
+                            {c.label}
+                          </option>
+                        ))}
+                        {customCovers.map((c) => (
+                          <option key={c.url} value={c.url}>
+                            {c.label}
+                          </option>
+                        ))}
                       </select>
+                      {watched.coverMediaUrl && (
+                        <div className="flex items-center gap-2 rounded-md border bg-slate-50 p-1.5">
+                          <img
+                            src={watched.coverMediaUrl}
+                            alt="封面缩略图"
+                            className="h-8 w-14 rounded object-cover"
+                          />
+                          <span className="truncate text-[11px] text-slate-600">
+                            {customCovers.find((c) => c.url === watched.coverMediaUrl)?.label ??
+                              PRESET_COVERS.find((c) => c.url === watched.coverMediaUrl)?.label ??
+                              "自定义封面"}
+                          </span>
+                        </div>
+                      )}
                     </div>
-                    <div>
-                      <label className="mb-1 block text-xs font-medium">全量目标发布组</label>
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <label className="text-xs font-medium">全量目标发布组</label>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setImportErr(null);
+                              setImportResult(null);
+                              setImportOpen(true);
+                            }}
+                            className="inline-flex items-center gap-1 text-[11px] font-medium text-gov-navy hover:underline"
+                          >
+                            <Users className="h-3 w-3" /> 导入号码清单
+                          </button>
+                          <button
+                            type="button"
+                            onClick={handleViewMembers}
+                            className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-600 hover:underline"
+                          >
+                            <Eye className="h-3 w-3" /> 查看明细
+                          </button>
+                        </div>
+                      </div>
                       <select
                         className="flex h-9 w-full rounded-md border border-input bg-background px-3 text-sm"
                         {...form.register("recipientGroupId")}
@@ -272,6 +471,9 @@ export default function GovComposePage() {
                           </option>
                         ))}
                       </select>
+                      <p className="text-[11px] text-slate-500">
+                        支持上传 .csv / .txt 或粘贴多行手机号（AES-128-GCM 加密 + HMAC 去重入库）。
+                      </p>
                     </div>
                   </div>
                   <div className="grid gap-3 sm:grid-cols-2">
@@ -410,6 +612,216 @@ export default function GovComposePage() {
         checking={busy === "save"}
         onRecheck={() => handleSaveAndPrecheck()}
       />
+
+      {/* 号码清单导入弹窗 */}
+      {importOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 backdrop-blur-sm">
+          <div className="w-full max-w-lg rounded-xl border bg-white p-5 shadow-2xl">
+            <div className="flex items-center justify-between border-b pb-3">
+              <div>
+                <h3 className="text-sm font-bold text-slate-900">导入发送组号码清单</h3>
+                <p className="text-[11px] text-slate-500">自动校验 11 位手机号、四网号段识别、去重并以 AES-128-GCM 加密入库</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setImportOpen(false)}
+                className="rounded p-1 text-slate-500 hover:bg-slate-100"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleImportAudience} className="mt-4 space-y-3 text-xs">
+              <div className="flex gap-2 rounded-lg bg-slate-100 p-1">
+                <button
+                  type="button"
+                  onClick={() => setImportMode("new")}
+                  className={cn(
+                    "flex-1 rounded-md py-1.5 font-medium transition-colors",
+                    importMode === "new" ? "bg-white text-gov-navy shadow-sm" : "text-slate-600"
+                  )}
+                >
+                  新建发布组
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setImportMode("append")}
+                  className={cn(
+                    "flex-1 rounded-md py-1.5 font-medium transition-colors",
+                    importMode === "append" ? "bg-white text-gov-navy shadow-sm" : "text-slate-600"
+                  )}
+                >
+                  向已有组追加（含测试白名单）
+                </button>
+              </div>
+
+              {importMode === "new" ? (
+                <div className="space-y-2">
+                  <div>
+                    <label className="mb-1 block font-medium">新发布组名称</label>
+                    <Input
+                      value={importName}
+                      onChange={(e) => setImportName(e.target.value)}
+                      placeholder="例如：2027春运专项发布组"
+                      required
+                    />
+                  </div>
+                  <label className="flex items-center gap-2 text-[11px] text-slate-600">
+                    <input
+                      type="checkbox"
+                      checked={importIsTest}
+                      onChange={(e) => setImportIsTest(e.target.checked)}
+                    />
+                    设为内部测试白名单组（护栏 1 物理隔离，不会出现在全量发送下拉框）
+                  </label>
+                </div>
+              ) : (
+                <div>
+                  <label className="mb-1 block font-medium">选择目标发送组</label>
+                  <select
+                    className="flex h-9 w-full rounded-md border border-input bg-background px-3 text-sm"
+                    value={importTargetGroupId}
+                    onChange={(e) => setImportTargetGroupId(e.target.value)}
+                  >
+                    {groups.map((g) => (
+                      <option key={g.id} value={g.id}>
+                        {g.isTest ? "[测试组] " : "[发布组] "}
+                        {g.name} ({g.totalCnt} 人)
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <label className="font-medium">上传 CSV / TXT 文件（≤10MB，选填）</label>
+                  <a
+                    href="/api/internal/gov/recipient-groups/template"
+                    className="inline-flex items-center gap-1 text-[11px] font-medium text-gov-navy hover:underline"
+                  >
+                    <Download className="h-3 w-3" /> 下载 CSV 模板
+                  </a>
+                </div>
+                <input
+                  type="file"
+                  accept=".csv,.txt,text/csv,text/plain"
+                  onChange={(e) => setImportFile(e.target.files?.[0] ?? null)}
+                  className="block w-full rounded-md border border-input bg-background px-2.5 py-1.5 text-xs file:mr-3 file:rounded file:border-0 file:bg-slate-100 file:px-2.5 file:py-1 file:text-xs file:font-medium"
+                />
+                {importFile && (
+                  <div className="text-[11px] text-emerald-700">已选择文件：{importFile.name}</div>
+                )}
+              </div>
+
+              <div>
+                <label className="mb-1 block font-medium">或直接粘贴手机号（支持换行 / 逗号 / 空格分隔）</label>
+                <Textarea
+                  rows={4}
+                  value={importRawText}
+                  onChange={(e) => setImportRawText(e.target.value)}
+                  placeholder={"13857100001\n18957100002,备注\n18657100003 19257100004"}
+                  className="font-mono text-xs"
+                />
+              </div>
+
+              {importErr && (
+                <div className="rounded-md border border-red-200 bg-red-50 px-3 py-2 text-red-700">{importErr}</div>
+              )}
+
+              {importResult && (
+                <div className="space-y-1 rounded-md border border-emerald-200 bg-emerald-50 px-3 py-2 text-emerald-900">
+                  <div className="font-semibold">
+                    导入成功：{importResult.group.name}（当前共 {importResult.group.totalCnt} 人）
+                  </div>
+                  <div>
+                    新增 {importResult.summary.validAdded} 条 · 去重跳过 {importResult.summary.duplicatesSkipped} 条 · 非法忽略 {importResult.summary.invalidCount} 条
+                  </div>
+                  <div className="font-mono text-[11px]">
+                    移动 {importResult.summary.carrierBreakdown.CMCC} / 电信 {importResult.summary.carrierBreakdown.CTCC} / 联通 {importResult.summary.carrierBreakdown.CUCC} / 广电192 {importResult.summary.carrierBreakdown.CBN}
+                  </div>
+                </div>
+              )}
+
+              <div className="flex justify-end gap-2 pt-2">
+                <Button type="button" variant="outline" size="sm" onClick={() => setImportOpen(false)}>
+                  关闭
+                </Button>
+                <Button type="submit" size="sm" disabled={importing}>
+                  <Upload className="h-3.5 w-3.5" /> {importing ? "加密导入中..." : "开始校验并导入"}
+                </Button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* 发送组脱敏号码明细弹窗 */}
+      {membersOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 backdrop-blur-sm">
+          <div className="w-full max-w-lg rounded-xl border bg-white p-5 shadow-2xl">
+            <div className="flex items-center justify-between border-b pb-3">
+              <div>
+                <h3 className="text-sm font-bold text-slate-900">发送组脱敏号码明细（仅展示前 50 条）</h3>
+                <p className="text-[11px] text-slate-500">
+                  {membersData?.group?.name ?? "加载中..."} · 全程脱敏展示，严禁前端暴露明文
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setMembersOpen(false)}
+                className="rounded p-1 text-slate-500 hover:bg-slate-100"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            {membersLoading ? (
+              <div className="py-8 text-center text-xs text-slate-500">正在加载...</div>
+            ) : membersData ? (
+              <div className="mt-3 space-y-3 text-xs">
+                <div className="grid grid-cols-4 gap-2 rounded-lg bg-slate-50 p-2.5 text-center font-mono text-[11px]">
+                  <div>移动: <strong>{membersData.carrierBreakdown.CMCC}</strong></div>
+                  <div>电信: <strong>{membersData.carrierBreakdown.CTCC}</strong></div>
+                  <div>联通: <strong>{membersData.carrierBreakdown.CUCC}</strong></div>
+                  <div>广电: <strong>{membersData.carrierBreakdown.CBN}</strong></div>
+                </div>
+                <div className="max-h-64 overflow-y-auto rounded-lg border">
+                  <table className="w-full text-left text-xs">
+                    <thead className="sticky top-0 border-b bg-slate-50 text-slate-600">
+                      <tr>
+                        <th className="p-2">脱敏手机号</th>
+                        <th className="p-2">归属运营商</th>
+                        <th className="p-2">入库时间</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y">
+                      {membersData.members.map((m: any) => (
+                        <tr key={m.id}>
+                          <td className="p-2 font-mono">{m.mobileMask}</td>
+                          <td className="p-2 font-mono">{m.carrier}</td>
+                          <td className="p-2 text-slate-500">{new Date(m.createdAt).toLocaleString("zh-CN")}</td>
+                        </tr>
+                      ))}
+                      {membersData.members.length === 0 && (
+                        <tr>
+                          <td colSpan={3} className="p-4 text-center text-slate-400">暂无成员</td>
+                        </tr>
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+                <div className="flex items-center justify-between text-[11px] text-slate-500">
+                  <span>组内总数：{membersData.total} 人</span>
+                  <Button type="button" variant="outline" size="sm" onClick={() => setMembersOpen(false)}>
+                    关闭
+                  </Button>
+                </div>
+              </div>
+            ) : null}
+          </div>
+        </div>
+      )}
     </div>
   );
 }

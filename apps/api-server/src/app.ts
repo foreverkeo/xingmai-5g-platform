@@ -13,6 +13,7 @@ import { registerGovRoutes } from "./routes/internal/gov.js";
 import { registerOpsRoutes } from "./routes/internal/ops.js";
 import { registerSandboxRoutes } from "./routes/internal/sandbox.js";
 import { registerNorthboundV1Routes } from "./routes/v1/northbound.js";
+import { registerZhixunCallbackRoutes } from "./routes/callbacks/zhixun.js";
 
 export async function buildApiApp(): Promise<{
   app: FastifyInstance;
@@ -121,6 +122,7 @@ export async function buildApiApp(): Promise<{
   registerOpsRoutes(app, redis);
   registerSandboxRoutes(app, redis);
   registerNorthboundV1Routes(app, redis);
+  registerZhixunCallbackRoutes(app, redis);
 
   await app.ready();
 

@@ -6,6 +6,7 @@ import {
   MockFourNetDriver,
   MockSandboxRegistry,
   YuexinMcpDriver,
+  ZhixunSmsDriver,
 } from "./index.js";
 
 describe("Mode 1：中国移动 V2.1.21 直连驱动与电联 MaaP 驱动", () => {
@@ -157,5 +158,200 @@ describe("Mode 3 与高仿真四网 Mock 40,000 条并发压测", () => {
     const mcp = new YuexinMcpDriver({ mcpUrl: "https://ccms.zclick.cn:57263/mcp" });
     expect(mcp.mode).toBe("MCP_CLIENT");
     expect(mcp.supportedFormats).toEqual(["AIM_YUEXIN"]);
+  });
+});
+
+describe("Mode 2：智讯三网文本短信兜底驱动（ZhixunSmsDriver）", () => {
+  it("应严格按 MD5(appkey+appsecret+timestamp) 生成 32 位小写签名并支持分批与 uid 映射", async () => {
+    const chunkSizes: number[] = [];
+    const seenAuth: any[] = [];
+    const driver = new ZhixunSmsDriver({
+      endpoint: "http://116.62.175.109:9090",
+      appkey: "testkey",
+      appcode: "testcode",
+      appsecret: "testsecret",
+      extend: "001",
+      fetchFn: (async (url: any, init: any) => {
+        const body = JSON.parse(init.body);
+        seenAuth.push({ url: String(url), appkey: body.appkey, appcode: body.appcode, sign: body.sign, timestamp: body.timestamp });
+        chunkSizes.push(body.sms.length);
+        return new Response(
+          JSON.stringify({
+            code: "00000",
+            desc: "提交成功",
+            result: body.sms.map((s: any, i: number) => ({
+              status: "00000",
+              phone: s.phone,
+              desc: "提交成功",
+              uid: `UID-${chunkSizes.length}-${i}`,
+            })),
+          }),
+          { status: 200 }
+        );
+      }) as typeof fetch,
+    });
+
+    const fixedTs = "1520496753938";
+    const expectedSign = crypto.createHash("md5").update("testkeytestsecret1520496753938", "utf8").digest("hex");
+    expect(driver.computeSign(fixedTs)).toBe(expectedSign);
+    expect(driver.computeSign(fixedTs)).toMatch(/^[0-9a-f]{32}$/);
+
+    const items = Array.from({ length: 1250 }, (_, i) => ({
+      parentMsgId: `PM-${i}`,
+      mobile: `138571${String(i).padStart(5, "0")}`,
+    }));
+    const res = await driver.sendBatch({
+      batchId: "ZX-1250",
+      issueId: "I-ZX",
+      chatbotUri: "sip:bot",
+      format: "SMS_TEXT",
+      smsFallbackText: "【浙江省公安厅新闻中心】测试短信",
+      rcsTimeoutSeconds: 0,
+      items,
+    });
+
+    expect(res.accepted).toBe(true);
+    expect(chunkSizes).toEqual([1000, 250]);
+    expect(Object.keys(res.msgIdMap).length).toBe(1250);
+    expect(res.msgIdMap["PM-0"]).toBe("UID-1-0");
+    expect(res.msgIdMap["PM-1000"]).toBe("UID-2-0");
+    expect(seenAuth[0].url).toBe("http://116.62.175.109:9090/sms/distinct/v1");
+    expect(seenAuth[0].sign).toBe(
+      crypto.createHash("md5").update(`testkeytestsecret${seenAuth[0].timestamp}`, "utf8").digest("hex")
+    );
+  });
+
+  it("应支持同内容群发 /sms/batch/v1 与余额查询 /sms/balance/v1", async () => {
+    const driver = new ZhixunSmsDriver({
+      appkey: "k1",
+      appcode: "c1",
+      appsecret: "s1",
+      fetchFn: (async (url: any, init: any) => {
+        const u = String(url);
+        const body = JSON.parse(init.body);
+        if (u.endsWith("/sms/batch/v1")) {
+          expect(body.phone).toBe("13800000001,13800000002");
+          return new Response(
+            JSON.stringify({
+              code: "00000",
+              desc: "提交成功",
+              uid: "BATCH-UID-1",
+              result: [
+                { status: "00000", phone: "13800000001", desc: "提交成功" },
+                { status: "00000", phone: "13800000002", desc: "提交成功" },
+              ],
+            }),
+            { status: 200 }
+          );
+        }
+        if (u.endsWith("/sms/balance/v1")) {
+          return new Response(
+            JSON.stringify({ appkey: "k1", balance: "50", balance_time: "2026-12-25 10:00:00" }),
+            { status: 200 }
+          );
+        }
+        return new Response("{}", { status: 404 });
+      }) as typeof fetch,
+    });
+
+    const batchRes = await driver.sendSameContentBatch({
+      phones: ["13800000001", "13800000002"],
+      msg: "【测试】你好",
+    });
+    expect(batchRes.accepted).toBe(true);
+    expect(batchRes.uids).toEqual(["BATCH-UID-1"]);
+    expect(batchRes.results.length).toBe(2);
+
+    const bal = await driver.queryBalance();
+    expect(bal.balance).toBe(50);
+    expect(bal.balanceTime).toBe("2026-12-25 10:00:00");
+    expect((await driver.healthCheck()).healthy).toBe(true);
+  });
+
+  it("应正确解析状态报告/上行退订及 F0050 无数据响应", async () => {
+    let reportEmpty = false;
+    let moEmpty = false;
+    const driver = new ZhixunSmsDriver({
+      appkey: "k1",
+      appcode: "c1",
+      appsecret: "s1",
+      fetchFn: (async (url: any) => {
+        const u = String(url);
+        if (u.endsWith("/sms/report/v1")) {
+          if (reportEmpty) {
+            return new Response(JSON.stringify({ code: "F0050", desc: "无数据" }), { status: 200 });
+          }
+          return new Response(
+            JSON.stringify([
+              { appkey: "k1", desc: "DELIVRD", phone: "15200000006", report_time: "2026-12-25 01:01:46", status: "0", uid: "uid_ok" },
+              { appkey: "k1", desc: "UNDELIV", phone: "15200000007", report_time: "2026-12-25 01:01:49", status: "2", uid: "uid_fail" },
+            ]),
+            { status: 200 }
+          );
+        }
+        if (u.endsWith("/sms/mo/v1")) {
+          if (moEmpty) {
+            return new Response(JSON.stringify({ code: "F0050", desc: "无数据" }), { status: 200 });
+          }
+          return new Response(
+            JSON.stringify([
+              { appkey: "k1", deliver_time: "2026-12-25 01:35:41", extend: "123", msg: "TD", phone: "13900000200" },
+              { appkey: "k1", deliver_time: "2026-12-25 01:36:00", extend: "", msg: "收到谢谢", phone: "13900000201" },
+            ]),
+            { status: 200 }
+          );
+        }
+        return new Response("{}", { status: 404 });
+      }) as typeof fetch,
+    });
+
+    const reports = await driver.pullReports(200);
+    expect(reports.length).toBe(2);
+    expect(reports[0].sendStatus).toBe("DELIVRD");
+    expect(reports[0].stdErrCode).toBe("DELIVRD");
+    expect(reports[0].deliveredFormat).toBe("SMS_TEXT");
+    expect(reports[0].upstreamMsgId).toBe("uid_ok");
+    expect(reports[1].sendStatus).toBe("FAILED");
+    expect(reports[1].rawErrCode).toBe("UNDELIV");
+
+    reportEmpty = true;
+    expect(await driver.pullReports(200)).toEqual([]);
+
+    const mos = await driver.pullMo(200);
+    expect(mos.length).toBe(2);
+    expect(mos[0].isUnsubscribe).toBe(true);
+    expect(mos[1].isUnsubscribe).toBe(false);
+
+    moEmpty = true;
+    expect(await driver.pullMo(200)).toEqual([]);
+  });
+
+  it("应对 F0014 IP 白名单与 F0025 签名未报备抛出清晰错误", async () => {
+    const mk = (code: string, desc: string) =>
+      new ZhixunSmsDriver({
+        appkey: "k1",
+        appcode: "c1",
+        appsecret: "s1",
+        fetchFn: (async () => new Response(JSON.stringify({ code, desc, result: [] }), { status: 200 })) as typeof fetch,
+      });
+
+    await expect(
+      mk("F0014", "请求ip不在白名单内").sendBatch({
+        batchId: "B-IP",
+        issueId: "I-1",
+        chatbotUri: "sip:bot",
+        format: "SMS_TEXT",
+        smsFallbackText: "测试",
+        rcsTimeoutSeconds: 0,
+        items: [{ parentMsgId: "P1", mobile: "13800000001" }],
+      })
+    ).rejects.toThrow(/F0014.*白名单/);
+
+    await expect(
+      mk("F0025", "内容签名未报备/无签名").sendSameContentBatch({
+        phones: ["13800000001"],
+        msg: "无签名测试",
+      })
+    ).rejects.toThrow(/F0025.*签名/);
   });
 });
