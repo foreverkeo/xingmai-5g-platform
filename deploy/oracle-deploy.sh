@@ -128,11 +128,13 @@ fi
 
 echo "[5/8] 正在构建多架构镜像并启动全部容器（首次构建约 3–6 分钟，请耐心等待）..."
 docker compose -f docker-compose.prod.yml --env-file "${ENV_FILE}" up -d --build
+docker compose -f docker-compose.prod.yml --env-file "${ENV_FILE}" restart gateway
 
-echo "[6/8] 正在等待网关健康检查 http://127.0.0.1:${HOST_PORT}/health ..."
+echo "[6/8] 正在等待网关与前端健康检查 http://127.0.0.1:${HOST_PORT}/{health,login} ..."
 HEALTH_OK=0
 for i in $(seq 1 40); do
-  if curl -fsS --max-time 3 "http://127.0.0.1:${HOST_PORT}/health" >/dev/null 2>&1; then
+  if curl -fsS --max-time 3 "http://127.0.0.1:${HOST_PORT}/health" >/dev/null 2>&1 \
+    && curl -fsS --max-time 5 "http://127.0.0.1:${HOST_PORT}/login" >/dev/null 2>&1; then
     HEALTH_OK=1
     break
   fi
@@ -140,11 +142,11 @@ for i in $(seq 1 40); do
 done
 
 if [ "${HEALTH_OK}" -ne 1 ]; then
-  echo "[ERROR] 网关健康检查超时，请执行以下命令排查日志："
-  echo "  cd ${APP_DIR} && docker compose -f docker-compose.prod.yml --env-file .env.prod logs --tail=80"
+  echo "[ERROR] 网关或前端（/login）健康检查超时，请执行以下命令排查日志："
+  echo "  cd ${APP_DIR} && docker compose -f docker-compose.prod.yml --env-file .env.prod logs --tail=80 gateway api-server web-portal"
   exit 1
 fi
-echo "[6/8] 网关健康检查通过！"
+echo "[6/8] 网关与前端健康检查通过（/health 与 /login 均返回 200）！"
 
 # 自动配置 Caddy（优先适配 Docker Caddy 容器，其次回退宿主机 systemd /etc/caddy/Caddyfile）
 CADDY_MODE="none"
@@ -267,13 +269,14 @@ else
   echo "[7/8] 未检测到运行中的 Docker Caddy 容器（${CADDY_CONTAINER}）或宿主机 /etc/caddy/Caddyfile。请参考 deploy/Caddyfile.xm5g 手动添加反代。"
 fi
 
-# 端到端 HTTPS + SNI 校验（防止出现本机健康但公网 525 的“假成功”）
+# 端到端 HTTPS + SNI 校验（防止出现本机健康但公网 525/502 的“假成功”）
 if [ "${XM5G_SKIP_HTTPS_CHECK:-0}" = "1" ]; then
   echo "[8/8] 已设置 XM5G_SKIP_HTTPS_CHECK=1，跳过 HTTPS/SNI 校验。"
 elif [ "${CADDY_MODE}" = "docker" ] || [ "${CADDY_MODE}" = "systemd" ]; then
-  echo "[8/8] 正在校验端到端 HTTPS + SNI: https://${DOMAIN}/health ..."
+  echo "[8/8] 正在校验端到端 HTTPS + SNI: https://${DOMAIN}/{health,login} ..."
   for i in $(seq 1 8); do
-    if curl -fsS --max-time 5 --resolve "${DOMAIN}:443:127.0.0.1" "https://${DOMAIN}/health" >/dev/null 2>&1; then
+    if curl -fsS --max-time 5 --resolve "${DOMAIN}:443:127.0.0.1" "https://${DOMAIN}/health" >/dev/null 2>&1 \
+      && curl -fsS --max-time 5 --resolve "${DOMAIN}:443:127.0.0.1" "https://${DOMAIN}/login" >/dev/null 2>&1; then
       HTTPS_STATUS="trusted"
       break
     fi
@@ -283,13 +286,14 @@ elif [ "${CADDY_MODE}" = "docker" ] || [ "${CADDY_MODE}" = "systemd" ]; then
   done
 
   if [ "${HTTPS_STATUS}" != "trusted" ]; then
-    if curl -fsSk --max-time 5 --resolve "${DOMAIN}:443:127.0.0.1" "https://${DOMAIN}/health" >/dev/null 2>&1; then
+    if curl -fsSk --max-time 5 --resolve "${DOMAIN}:443:127.0.0.1" "https://${DOMAIN}/health" >/dev/null 2>&1 \
+      && curl -fsSk --max-time 5 --resolve "${DOMAIN}:443:127.0.0.1" "https://${DOMAIN}/login" >/dev/null 2>&1; then
       HTTPS_STATUS="self_signed"
-      echo "[8/8] [INFO] HTTPS 已连通（检测到自签/内部证书）。若使用 Cloudflare，请将 SSL/TLS 模式设为 Full。"
+      echo "[8/8] [INFO] HTTPS 已连通（检测到自签/内部证书，/health 与 /login 均返回 200）。若使用 Cloudflare，请将 SSL/TLS 模式设为 Full。"
     else
       HTTPS_STATUS="failed"
-      echo "[8/8] [WARN] HTTPS + SNI 校验未通过（可能触发 Cloudflare 525 错误）。"
-      echo "  常见原因：DNS 尚未指向本机，或 Cloudflare 开启了橙云代理卡住 ACME 首次签发。"
+      echo "[8/8] [WARN] HTTPS + SNI 校验未通过（可能触发 Cloudflare 525 或 502 错误）。"
+      echo "  常见原因：DNS 尚未指向本机、Cloudflare 橙云卡住 ACME 首次签发，或 web-portal/gateway 异常。"
       echo "  建议先将 A 记录设为「仅 DNS（灰云）」，确认 https://${DOMAIN} 正常签出证书后再切回橙云。"
       echo "  最近 20 行 Caddy 日志如下："
       if [ "${CADDY_MODE}" = "docker" ]; then
@@ -299,7 +303,7 @@ elif [ "${CADDY_MODE}" = "docker" ] || [ "${CADDY_MODE}" = "systemd" ]; then
       fi
     fi
   else
-    echo "[8/8] HTTPS + SNI 端到端校验通过（受信任证书）！"
+    echo "[8/8] HTTPS + SNI 端到端校验通过（受信任证书，/health 与 /login 均返回 200）！"
   fi
 else
   echo "[8/8] Caddy 模式为 ${CADDY_MODE}，跳过自动 HTTPS/SNI 校验。"
