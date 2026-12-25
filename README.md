@@ -54,7 +54,7 @@ pnpm build
 
 ## Oracle 云主机一键部署（`xm5g.foreverkeo.com`）
 
-兼容 ARM64 (Ampere A1) 与 AMD64，与宿主机 Caddy 共存（仅绑定 `127.0.0.1:18085`）：
+兼容 ARM64 (Ampere A1) 与 AMD64，自动适配 Docker `caddy` 容器（同网段 `xm5g-gateway:8085`）与宿主机 systemd Caddy（`127.0.0.1:18085`）：
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/foreverkeo/xingmai-5g-platform/main/deploy/oracle-deploy.sh | sudo bash
