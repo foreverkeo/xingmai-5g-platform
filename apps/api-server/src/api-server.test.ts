@@ -14,6 +14,7 @@ describe("Phase 4：Fastify 5 API、HMAC 防重放、RBAC 隔离、三审三校�
   const createdGroupIds: string[] = [];
   const createdParentIds: string[] = [];
   const createdTdMobile = "13857199876";
+  const createdHwTdMobile = "13957199888";
 
   beforeAll(async () => {
     const built = await buildApiApp();
@@ -50,11 +51,11 @@ describe("Phase 4：Fastify 5 API、HMAC 防重放、RBAC 隔离、三审三校�
     await prisma.blacklist.deleteMany({
       where: {
         tenantId: "tenant_zj_gat_2027",
-        mobileHash: protectMobile(createdTdMobile).mobileHash,
+        mobileHash: { in: [protectMobile(createdTdMobile).mobileHash, protectMobile(createdHwTdMobile).mobileHash] },
         scope: "TENANT",
       },
     });
-    await prisma.channelConfig.deleteMany({ where: { id: "ch_zhixun_sms_fallback" } });
+    await prisma.channelConfig.deleteMany({ where: { id: { in: ["ch_zhixun_sms_fallback", "ch_huiwang_5g_csp"] } } });
     await closeApp();
     await prisma.$disconnect();
   });
@@ -405,5 +406,137 @@ describe("Phase 4：Fastify 5 API、HMAC 防重放、RBAC 隔离、三审三校�
     const dbRow = await prisma.channelConfig.findUniqueOrThrow({ where: { id: "ch_zhixun_sms_fallback" } });
     expect(dbRow.credEnc).toBeTruthy();
     expect(dbRow.credEnc).not.toContain("super_secret_never_return");
+  });
+
+  it("路线 A：汇网 5G 加密配置接口保存密文、不回显密码并返回 3 个回调地址", async () => {
+    const putRes = await agent
+      .put("/api/internal/ops/huiwang5g/config")
+      .set("Authorization", `Bearer ${opsToken}`)
+      .send({
+        gatewayUrl: "http://121.37.9.66:8001/sms",
+        userName: "942553",
+        password: "hw_secret_never_expose",
+        signName: "【浙江省公安厅新闻中心】",
+        extcode: "08",
+        autoRenew: true,
+        enabled: true,
+      });
+    expect(putRes.status).toBe(200);
+    expect(putRes.body.configured).toBe(true);
+    expect(putRes.body.enabled).toBe(true);
+    expect(putRes.body.autoRenew).toBe(true);
+    expect(putRes.body.callbackTemplateUrl).toContain("/api/callbacks/huiwang5g/template");
+    expect(putRes.body.callbackReportUrl).toContain("/api/callbacks/huiwang5g/report");
+    expect(putRes.body.callbackUpstreamUrl).toContain("/api/callbacks/huiwang5g/upstream");
+    expect(JSON.stringify(putRes.body)).not.toContain("hw_secret_never_expose");
+
+    const getRes = await agent
+      .get("/api/internal/ops/huiwang5g/status")
+      .set("Authorization", `Bearer ${opsToken}`);
+    expect(getRes.status).toBe(200);
+    expect(getRes.body.source).toBe("db");
+    expect(getRes.body.userNameMasked).toContain("****");
+    expect(JSON.stringify(getRes.body)).not.toContain("hw_secret_never_expose");
+
+    const dbRow = await prisma.channelConfig.findUniqueOrThrow({ where: { id: "ch_huiwang_5g_csp" } });
+    expect(dbRow.credEnc).toBeTruthy();
+    expect(dbRow.credEnc).not.toContain("hw_secret_never_expose");
+  });
+
+  it("路线 A：汇网 5G 模板审核推送 / 回执推送 / 上行 MO 推送回调闭环", async () => {
+    expect(createdIssueId).toBeTruthy();
+    const tplPush = await agent
+      .post("/api/callbacks/huiwang5g/template")
+      .send({
+        templateId: 88099,
+        status: "1",
+        message: "审核通过",
+        callData: createdIssueId,
+      });
+    expect(tplPush.status).toBe(200);
+    expect(tplPush.body).toEqual({ code: 0, message: "ok" });
+
+    const issue = await prisma.newsIssue.findUniqueOrThrow({ where: { id: createdIssueId } });
+    const payload = issue.cardPayloadJson as Record<string, any>;
+    expect(payload.huiwangTemplateId).toBe(88099);
+    expect(payload.huiwangTemplateStatus).toBe("APPROVED");
+
+    const parentMsgId = `PM-HW-CB-${Date.now()}`;
+    const msgId = `9900${Date.now().toString().slice(-5)}`;
+    const mobile = "13857199881";
+    const p = protectMobile(mobile);
+    createdParentIds.push(parentMsgId);
+
+    await prisma.msgParentTask.create({
+      data: {
+        parentMsgId,
+        tenantId: "tenant_zj_gat_2027",
+        issueId: createdIssueId,
+        batchId: "B-HW-CB",
+        mobileHash: p.mobileHash,
+        mobileEnc: p.mobileEnc,
+        mobileMask: p.mobileMask,
+        carrier: "CMCC",
+        fallbackMode: "MODE_A",
+        finalStatus: "PENDING",
+        billCount: 0,
+      },
+    });
+    await prisma.msgChildAttempt.create({
+      data: {
+        parentMsgId,
+        attemptNo: 1,
+        channelFormat: "RCS_5G",
+        driverMode: "AGGREGATOR_API",
+        channelConfigId: "ch_huiwang_5g_csp",
+        upstreamMsgId: `${msgId}:${mobile}`,
+        sendStatus: "ACCEPTED",
+      },
+    });
+
+    const reportRes = await agent
+      .post("/api/callbacks/huiwang5g/report")
+      .send([
+        {
+          msgId: Number(msgId),
+          phone: mobile,
+          status: "DELIVRD",
+          receiveTime: "2026-12-25 11:00:00",
+          toSmsType: 1,
+        },
+      ]);
+    expect(reportRes.status).toBe(200);
+    expect(reportRes.body).toEqual({ code: 0, message: "ok" });
+
+    const parent = await prisma.msgParentTask.findUniqueOrThrow({ where: { parentMsgId } });
+    expect(parent.finalStatus).toBe("DELIVRD");
+    expect(parent.finalChannel).toBe("SMS_TEXT");
+    expect(parent.isFallback).toBe(true);
+    expect(parent.billCount).toBe(1);
+
+    const upRes = await agent
+      .post("/api/callbacks/huiwang5g/upstream")
+      .send([
+        { content: "TD", phone: createdHwTdMobile, receiveTime: "2026-12-25 11:01:00", destId: "1068001" },
+        { content: "1", phone: "13957199889", receiveTime: "2026-12-25 11:01:05", destId: "1068001" },
+      ]);
+    expect(upRes.status).toBe(200);
+    expect(upRes.body).toEqual({ code: 0, message: "ok" });
+
+    const bl = await prisma.blacklist.findFirst({
+      where: {
+        tenantId: "tenant_zj_gat_2027",
+        mobileHash: protectMobile(createdHwTdMobile).mobileHash,
+        scope: "TENANT",
+      },
+    });
+    expect(bl?.source).toBe("USER_TD");
+
+    const statusRes = await agent
+      .get("/api/internal/ops/huiwang5g/status")
+      .set("Authorization", `Bearer ${opsToken}`);
+    expect(statusRes.status).toBe(200);
+    expect(statusRes.body.recentUpstream.some((s: any) => s.content === "1" && s.mobileMask.includes("****"))).toBe(true);
+    expect(JSON.stringify(statusRes.body.recentUpstream)).not.toContain("13957199889");
   });
 });

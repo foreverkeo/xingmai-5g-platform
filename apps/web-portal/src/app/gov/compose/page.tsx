@@ -559,6 +559,97 @@ export default function GovComposePage() {
                 </CardDescription>
               </CardHeader>
               <CardContent className="space-y-3">
+                {/* 路线 A：汇网 5G 卡片模板报备状态栏 */}
+                {(() => {
+                  const tplPayload = (activeIssue?.cardPayloadJson ?? {}) as {
+                    huiwangTemplateId?: number;
+                    huiwangTemplateStatus?: "PENDING" | "APPROVED" | "REJECTED";
+                    huiwangTemplateMessage?: string;
+                  };
+                  const tplId = tplPayload.huiwangTemplateId;
+                  const tplStatus = tplPayload.huiwangTemplateStatus;
+                  const labelMap: Record<string, { text: string; variant: "secondary" | "warning" | "success" | "destructive" }> = {
+                    PENDING: { text: "审核中", variant: "warning" },
+                    APPROVED: { text: "已生效", variant: "success" },
+                    REJECTED: { text: "已驳回", variant: "destructive" },
+                  };
+                  const badge = tplStatus ? labelMap[tplStatus] : { text: "未报备", variant: "secondary" as const };
+                  return (
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-sky-200 bg-sky-50/70 px-3 py-2 text-xs">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-semibold text-gov-navy">汇网 5G 卡片模板报备</span>
+                        <Badge variant={badge.variant}>{badge.text}</Badge>
+                        {tplId ? (
+                          <span className="font-mono text-[11px] text-slate-600">模板 ID：{tplId}</span>
+                        ) : (
+                          <span className="text-[11px] text-slate-500">请先上传 JPG/PNG/GIF 封面并保存</span>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          disabled={!activeIssue || busy !== null}
+                          onClick={async () => {
+                            if (!activeIssue) return;
+                            setBusy("hw-submit");
+                            setMsg(null);
+                            try {
+                              await apiFetch(`/api/internal/gov/issues/${activeIssue.id}`, {
+                                method: "PUT",
+                                body: JSON.stringify(form.getValues()),
+                              });
+                              const res = await apiFetch<{ templateId: number; issue: any }>(
+                                `/api/internal/gov/issues/${activeIssue.id}/huiwang-template`,
+                                { method: "POST" }
+                              );
+                              loadIssueIntoForm(res.issue);
+                              setMsg({
+                                text: `已提交汇网 5G 卡片模板报备（模板 ID：${res.templateId}），当前状态：审核中。`,
+                                tone: "ok",
+                              });
+                            } catch (e: any) {
+                              setMsg({ text: e.message, tone: "err" });
+                            } finally {
+                              setBusy(null);
+                            }
+                          }}
+                        >
+                          <Upload className="h-3 w-3" /> 提交 5G 模板报备
+                        </Button>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          disabled={!activeIssue || !tplId || busy !== null}
+                          onClick={async () => {
+                            if (!activeIssue) return;
+                            setBusy("hw-status");
+                            setMsg(null);
+                            try {
+                              const res = await apiFetch<{ templateId: number; status: string; message: string }>(
+                                `/api/internal/gov/issues/${activeIssue.id}/huiwang-template/status`
+                              );
+                              await refresh();
+                              setMsg({
+                                text: `模板 ${res.templateId} 最新状态：${res.status}${res.message ? `（${res.message}）` : ""}`,
+                                tone: res.status === "REJECTED" ? "err" : "ok",
+                              });
+                            } catch (e: any) {
+                              setMsg({ text: e.message, tone: "err" });
+                            } finally {
+                              setBusy(null);
+                            }
+                          }}
+                        >
+                          刷新审核状态
+                        </Button>
+                      </div>
+                    </div>
+                  );
+                })()}
+
                 <div className="flex flex-wrap items-center gap-3">
                   <Button id="btn-test-send" variant="secondary" onClick={handleTestSend} disabled={!activeIssue || busy !== null}>
                     <Send className="h-3.5 w-3.5" /> ① 发送测试白名单核验（解锁）

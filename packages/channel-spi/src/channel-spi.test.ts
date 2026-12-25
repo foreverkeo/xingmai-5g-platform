@@ -7,6 +7,7 @@ import {
   MockSandboxRegistry,
   YuexinMcpDriver,
   ZhixunSmsDriver,
+  Huiwang5gCspDriver,
 } from "./index.js";
 
 describe("Mode 1：中国移动 V2.1.21 直连驱动与电联 MaaP 驱动", () => {
@@ -353,5 +354,175 @@ describe("Mode 2：智讯三网文本短信兜底驱动（ZhixunSmsDriver）", (
         msg: "无签名测试",
       })
     ).rejects.toThrow(/F0025.*签名/);
+  });
+});
+
+describe("Route A：汇网 5G 消息 CSP HTTP API 统一三网驱动（Huiwang5gCspDriver）", () => {
+  it("应严格按 MD5(userName+timestamp+MD5(password)) 双层签名并支持模板创建与审核查询", async () => {
+    const calls: Array<{ url: string; body: any }> = [];
+    const driver = new Huiwang5gCspDriver({
+      gatewayUrl: "http://121.37.9.66:8001/sms",
+      userName: "942553",
+      password: "SecretPassword",
+      signName: "【浙江省公安厅新闻中心】",
+      fetchFn: (async (url: any, init: any) => {
+        const u = String(url);
+        const body = JSON.parse(init.body);
+        calls.push({ url: u, body });
+        if (u.endsWith("/api/csp/createTemplate")) {
+          return new Response(JSON.stringify({ code: 0, message: "ok", templateId: 88001 }), { status: 200 });
+        }
+        if (u.endsWith("/api/csp/getTemplateStatus")) {
+          return new Response(
+            JSON.stringify({ code: 0, message: "审核通过", status: "1", callData: "issue_1" }),
+            { status: 200 }
+          );
+        }
+        return new Response("{}", { status: 404 });
+      }) as typeof fetch,
+    });
+
+    const ts = 1735100000000;
+    const pwdMd5 = crypto.createHash("md5").update("SecretPassword", "utf8").digest("hex");
+    const expectedSign = crypto.createHash("md5").update(`942553${ts}${pwdMd5}`, "utf8").digest("hex");
+    expect(driver.computeSign(ts)).toBe(expectedSign);
+    expect(driver.computeSign(ts)).toMatch(/^[0-9a-f]{32}$/);
+
+    const created = await driver.createTemplate({
+      name: "2027-001",
+      body: [{ title: "平安时报", text: "反诈预警", mediaType: "image/png", fileUrl: "https://example.com/a.png" }],
+      toSms: "【浙江省公安厅新闻中心】反诈预警",
+      callData: "issue_1",
+    });
+    expect(created.templateId).toBe(88001);
+    expect(calls[0].url).toBe("http://121.37.9.66:8001/sms/api/csp/createTemplate");
+    expect(calls[0].body.signName).toBe("【浙江省公安厅新闻中心】");
+
+    const status = await driver.getTemplateStatus(88001);
+    expect(status.status).toBe("1");
+    expect(status.callData).toBe("issue_1");
+  });
+
+  it("sendPlainText 应按 <=10000 切片，sendBatch 应支持模板群发并映射 msgId:mobile", async () => {
+    const plainChunkSizes: number[] = [];
+    let massFallcode: number | undefined;
+    let seq = 100;
+    const driver = new Huiwang5gCspDriver({
+      gatewayUrl: "http://121.37.9.66:8001/sms",
+      userName: "u1",
+      password: "p1",
+      fetchFn: (async (url: any, init: any) => {
+        const u = String(url);
+        const body = JSON.parse(init.body);
+        if (u.endsWith("/api/csp/sendPlainText")) {
+          plainChunkSizes.push(body.phoneList.length);
+          seq++;
+          return new Response(JSON.stringify({ code: 0, message: "ok", msgId: seq }), { status: 200 });
+        }
+        if (u.endsWith("/api/csp/sendMessageMass")) {
+          massFallcode = body.fallcode;
+          return new Response(JSON.stringify({ code: 0, message: "ok", msgId: 90001 }), { status: 200 });
+        }
+        return new Response("{}", { status: 404 });
+      }) as typeof fetch,
+    });
+
+    const phones = Array.from({ length: 12500 }, (_, i) => `13857${String(i).padStart(6, "0")}`);
+    const plainRes = await driver.sendPlainText({ content: "【测试】内容", phoneList: phones });
+    expect(plainRes.accepted).toBe(true);
+    expect(plainChunkSizes).toEqual([10000, 2500]);
+    expect(plainRes.msgIds.length).toBe(2);
+
+    const batchRes = await driver.sendBatch({
+      batchId: "HW-B1",
+      issueId: "I-1",
+      chatbotUri: "sip:bot",
+      format: "RCS_5G",
+      cardPayload: { huiwangTemplateId: 88001 },
+      smsFallbackText: "【测试】兜底",
+      rcsTimeoutSeconds: 60,
+      items: [
+        { parentMsgId: "PM-1", mobile: "13857100001" },
+        { parentMsgId: "PM-2", mobile: "13857100002" },
+      ],
+    });
+    expect(massFallcode).toBe(1);
+    expect(batchRes.msgIdMap["PM-1"]).toBe("90001:13857100001");
+    expect(batchRes.msgIdMap["PM-2"]).toBe("90001:13857100002");
+  });
+
+  it("应支持余额查询、回执 toSmsType 0/1/2 与 UT:0027 异常号映射及上行解析", async () => {
+    const driver = new Huiwang5gCspDriver({
+      gatewayUrl: "http://121.37.9.66:8001/sms",
+      userName: "u1",
+      password: "p1",
+      fetchFn: (async (url: any) => {
+        const u = String(url);
+        if (u.endsWith("/api/csp/getBalance")) {
+          return new Response(JSON.stringify({ code: 0, message: "ok", balance: 12345 }), { status: 200 });
+        }
+        if (u.endsWith("/api/csp/getReport")) {
+          return new Response(
+            JSON.stringify({
+              code: 0,
+              message: "ok",
+              data: [
+                { msgId: 101, phone: "13800000001", status: "DELIVRD", receiveTime: "2026-12-25 10:00:00", toSmsType: 0 },
+                { msgId: 102, phone: "13800000002", status: "DELIVRD", receiveTime: "2026-12-25 10:00:01", toSmsType: 1 },
+                { msgId: 103, phone: "13800000003", status: "DELIVRD", receiveTime: "2026-12-25 10:00:02", toSmsType: 2 },
+                { msgId: 104, phone: "13800000004", status: "UT:0027", receiveTime: "2026-12-25 10:00:03", toSmsType: 0 },
+              ],
+            }),
+            { status: 200 }
+          );
+        }
+        if (u.endsWith("/api/csp/getUpstream")) {
+          return new Response(
+            JSON.stringify({
+              code: 0,
+              message: "ok",
+              data: [
+                { content: "TD", phone: "13800000005", receiveTime: "2026-12-25 10:01:00", destId: "1068001" },
+                { content: "1", phone: "13800000006", receiveTime: "2026-12-25 10:01:05", destId: "1068001" },
+              ],
+            }),
+            { status: 200 }
+          );
+        }
+        return new Response("{}", { status: 404 });
+      }) as typeof fetch,
+    });
+
+    const hc = await driver.healthCheck();
+    expect(hc.healthy).toBe(true);
+    expect(hc.detail).toBe("BALANCE_12345");
+
+    const reports = await driver.pullReports(2000);
+    expect(reports[0].deliveredFormat).toBe("RCS_5G");
+    expect(reports[0].upstreamMsgId).toBe("101:13800000001");
+    expect(reports[1].deliveredFormat).toBe("SMS_TEXT");
+    expect(reports[2].deliveredFormat).toBe("VMS_VIDEO");
+    expect(reports[3].stdErrCode).toBe("EX_ABNORMAL");
+    expect(reports[3].sendStatus).toBe("FAILED");
+
+    const up = await driver.pullUpstream(2000);
+    expect(up[0].isUnsubscribe).toBe(true);
+    expect(up[1].isUnsubscribe).toBe(false);
+    expect(up[1].content).toBe("1");
+  });
+
+  it("应对错误码 2 / 10 / 16 / 25 抛出带中文说明的错误", async () => {
+    const mk = (code: number, message = "") =>
+      new Huiwang5gCspDriver({
+        gatewayUrl: "http://121.37.9.66:8001/sms",
+        userName: "u1",
+        password: "p1",
+        fetchFn: (async () => new Response(JSON.stringify({ code, message }), { status: 200 })) as typeof fetch,
+      });
+
+    await expect(mk(2).queryBalance()).rejects.toThrow(/\[2\].*鉴权错误/);
+    await expect(mk(10).queryBalance()).rejects.toThrow(/\[10\].*IP/);
+    await expect(mk(16).queryBalance()).rejects.toThrow(/\[16\].*时间戳/);
+    await expect(mk(25).sendPlainText({ content: "无签名", phoneList: ["13800000001"] })).rejects.toThrow(/\[25\].*【】/);
   });
 });

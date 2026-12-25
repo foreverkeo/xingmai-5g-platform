@@ -18,6 +18,7 @@ import {
   IssueStatus,
   blindIndexMobile,
   computeIssueDedupHash,
+  decryptAes128Gcm,
   prisma,
   protectMobile,
   sha256Hex,
@@ -34,10 +35,16 @@ import {
   runSixPointPrecheck,
   scheduleIssueCoolingDown,
 } from "@xingmai/dispatch-worker";
-import { uploadAssetBuffer } from "@xingmai/browser-agent";
+import { getAssetBuffer, uploadAssetBuffer } from "@xingmai/browser-agent";
 import { MockFourNetDriver, globalSandboxRegistry } from "@xingmai/channel-spi";
 import { requireRoles } from "../../plugins/auth2fa.js";
 import { getClientIp, writeAuditLog } from "../../plugins/auditLogger.js";
+import {
+  HUIWANG_5G_CHANNEL_ID,
+  createHuiwang5gDriverFromConfig,
+  loadHuiwang5gRuntimeConfig,
+  mapHuiwangTemplateStatus,
+} from "../callbacks/huiwang5g.js";
 
 const GOV_READ_ROLES: UserRole[] = ["GOV_EDITOR", "GOV_REVIEWER", "GOV_APPROVER", "AUDITOR"];
 const GOV_WRITE_ROLES: UserRole[] = ["GOV_EDITOR", "GOV_REVIEWER", "GOV_APPROVER"];
@@ -914,6 +921,152 @@ export function registerGovRoutes(app: FastifyInstance, redis: Redis, coolingQue
     return snap;
   });
 
+  // 路线 A：提交汇网 5G 消息卡片模板报备
+  app.post("/api/internal/gov/issues/:id/huiwang-template", { preHandler: [canWrite] }, async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const issue = await prisma.newsIssue.findUnique({ where: { id } });
+    if (!issue) return reply.code(404).send({ error: "ISSUE_NOT_FOUND" });
+
+    const { driver, config } = await createHuiwang5gDriverFromConfig();
+    const coverUrl = (issue.coverMediaUrl || "").trim();
+    if (/\.svg($|\?)/i.test(coverUrl)) {
+      return reply.code(400).send({
+        error: "UNSUPPORTED_TEMPLATE_MEDIA",
+        message: "5G 消息运营商模板不支持 SVG 格式，请先点击「上传封面」上传 JPG / PNG / GIF 图片后再报备模板",
+      });
+    }
+
+    let mediaField: {
+      mediaType: "image/jpeg" | "image/gif" | "image/png";
+      data?: string;
+      fileUrl?: string;
+    };
+
+    if (coverUrl.startsWith("/api/internal/assets/")) {
+      const key = decodeURIComponent(coverUrl.replace("/api/internal/assets/", ""));
+      const obj = await getAssetBuffer(key);
+      const mime = (obj.contentType || "").toLowerCase();
+      if (mime.includes("svg") || mime.includes("webp")) {
+        return reply.code(400).send({
+          error: "UNSUPPORTED_TEMPLATE_MEDIA",
+          message: "5G 消息运营商模板仅支持 JPG / PNG / GIF 图片，请重新上传后再报备模板",
+        });
+      }
+      const normalizedMime: "image/jpeg" | "image/gif" | "image/png" = mime.includes("png")
+        ? "image/png"
+        : mime.includes("gif")
+        ? "image/gif"
+        : "image/jpeg";
+      mediaField = {
+        mediaType: normalizedMime,
+        data: obj.body.toString("base64"),
+      };
+    } else if (/^https?:\/\//i.test(coverUrl)) {
+      const lower = coverUrl.toLowerCase();
+      if (lower.includes(".webp")) {
+        return reply.code(400).send({
+          error: "UNSUPPORTED_TEMPLATE_MEDIA",
+          message: "5G 消息运营商模板仅支持 JPG / PNG / GIF 图片",
+        });
+      }
+      mediaField = {
+        mediaType: lower.includes(".png") ? "image/png" : lower.includes(".gif") ? "image/gif" : "image/jpeg",
+        fileUrl: coverUrl,
+      };
+    } else {
+      return reply.code(400).send({
+        error: "UNSUPPORTED_TEMPLATE_MEDIA",
+        message: "5G 消息运营商模板不支持本地 SVG 占位图，请先点击「上传封面」上传 JPG / PNG / GIF 图片后再报备模板",
+      });
+    }
+
+    const res = await driver.createTemplate({
+      name: `${issue.issueNo}-${issue.title}`.slice(0, 40),
+      signName: config.signName,
+      body: [
+        {
+          title: issue.title,
+          text: issue.summary,
+          ...mediaField,
+          buttons: [
+            { type: 2, name: "阅读全文", value: issue.targetUrl },
+            { type: 3, name: "反诈热线", value: "96110" },
+          ],
+        },
+      ],
+      toSms: issue.smsFallbackText,
+      autoRenew: config.autoRenew,
+      extcode: config.extcode || undefined,
+      callData: issue.id,
+    });
+
+    const currentPayload =
+      issue.cardPayloadJson && typeof issue.cardPayloadJson === "object"
+        ? (issue.cardPayloadJson as Record<string, unknown>)
+        : {};
+    const updated = await prisma.newsIssue.update({
+      where: { id: issue.id },
+      data: {
+        cardPayloadJson: {
+          ...currentPayload,
+          huiwangTemplateId: res.templateId,
+          huiwangTemplateStatus: "PENDING",
+          huiwangTemplateMessage: res.message,
+          huiwangSyncedAt: new Date().toISOString(),
+        } as any,
+      },
+    });
+
+    await writeAuditLog({
+      tenantId: issue.tenantId,
+      userId: req.authUser!.id,
+      realName: req.authUser!.realName,
+      module: "COMPOSE",
+      action: "HUIWANG_TEMPLATE_SUBMITTED",
+      targetId: issue.id,
+      clientIp: getClientIp(req),
+      result: "SUCCESS",
+      detailJson: { issueNo: issue.issueNo, templateId: res.templateId },
+    });
+
+    return { templateId: res.templateId, status: "PENDING", message: res.message, issue: updated };
+  });
+
+  // 路线 A：查询汇网 5G 模板审核状态
+  app.get("/api/internal/gov/issues/:id/huiwang-template/status", { preHandler: [canRead] }, async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const issue = await prisma.newsIssue.findUnique({ where: { id } });
+    if (!issue) return reply.code(404).send({ error: "ISSUE_NOT_FOUND" });
+
+    const currentPayload =
+      issue.cardPayloadJson && typeof issue.cardPayloadJson === "object"
+        ? (issue.cardPayloadJson as Record<string, unknown>)
+        : {};
+    const templateId = Number(currentPayload.huiwangTemplateId);
+    if (!Number.isFinite(templateId) || templateId <= 0) {
+      return reply.code(400).send({ error: "TEMPLATE_NOT_SUBMITTED", message: "当前期次尚未提交汇网 5G 模板报备" });
+    }
+
+    const { driver } = await createHuiwang5gDriverFromConfig();
+    const res = await driver.getTemplateStatus(templateId);
+    const mapped = mapHuiwangTemplateStatus(res.status);
+
+    await prisma.newsIssue.update({
+      where: { id: issue.id },
+      data: {
+        cardPayloadJson: {
+          ...currentPayload,
+          huiwangTemplateId: templateId,
+          huiwangTemplateStatus: mapped,
+          huiwangTemplateMessage: res.message,
+          huiwangSyncedAt: new Date().toISOString(),
+        } as any,
+      },
+    });
+
+    return { templateId, status: mapped, message: res.message };
+  });
+
   // 护栏 1：发送到内部测试白名单解锁双锁
   app.post("/api/internal/gov/issues/:id/test-send", { preHandler: [canWrite] }, async (req, reply) => {
     const { id } = req.params as { id: string };
@@ -939,18 +1092,85 @@ export function registerGovRoutes(app: FastifyInstance, redis: Redis, coolingQue
       });
     }
 
-    const driver = new MockFourNetDriver("CMCC");
     const testMembers = await prisma.recipientMember.findMany({ where: { groupId: "grp_test_whitelist" }, take: 12 });
-    await driver.sendBatch({
-      batchId: `TEST-${issue.issueNo}`,
-      issueId: issue.id,
-      chatbotUri: "sip:106805719999@botplatform.rcs.chinamobile.com",
-      format: "RCS_5G",
-      cardPayload: issue.cardPayloadJson,
-      smsFallbackText: issue.smsFallbackText,
-      rcsTimeoutSeconds: 60,
-      items: testMembers.map((m, idx) => ({ parentMsgId: `TST-${idx}`, mobile: `138571090${String(idx).padStart(2, "0")}` })),
-    });
+    const hwCfg = await loadHuiwang5gRuntimeConfig();
+    let dispatchMode: "MOCK" | "HUIWANG_LIVE" = "MOCK";
+
+    if (hwCfg.configured && hwCfg.enabled && testMembers.length > 0) {
+      dispatchMode = "HUIWANG_LIVE";
+      const { driver } = await createHuiwang5gDriverFromConfig();
+      const decrypted = testMembers.map((m) => ({
+        member: m,
+        mobile: decryptAes128Gcm(m.mobileEnc),
+      }));
+      const phoneList = decrypted.map((d) => d.mobile);
+      const payloadObj =
+        issue.cardPayloadJson && typeof issue.cardPayloadJson === "object"
+          ? (issue.cardPayloadJson as Record<string, unknown>)
+          : {};
+      const tplId = Number(payloadObj.huiwangTemplateId);
+      const tplApproved = payloadObj.huiwangTemplateStatus === "APPROVED" && Number.isFinite(tplId) && tplId > 0;
+      const batchId = `TEST-${issue.issueNo}-${Date.now().toString().slice(-5)}`;
+
+      const sendRes = tplApproved
+        ? await driver.sendMessageMass({
+            templateId: tplId,
+            phoneList,
+            fallcode: issue.fallbackMode === "MODE_B" ? 2 : 1,
+            callData: batchId.slice(0, 64),
+          })
+        : await driver.sendPlainText({
+            content: /^【[^】]+】/.test(issue.smsFallbackText)
+              ? issue.smsFallbackText
+              : `${hwCfg.signName}${issue.smsFallbackText}`,
+            phoneList,
+            callData: batchId.slice(0, 64),
+          });
+      const msgId = sendRes.msgIds[0] ?? batchId;
+
+      for (let idx = 0; idx < decrypted.length; idx++) {
+        const { member, mobile } = decrypted[idx];
+        const parentMsgId = `PM-${batchId}-${idx + 1}`;
+        await prisma.msgParentTask.create({
+          data: {
+            parentMsgId,
+            tenantId: issue.tenantId,
+            issueId: issue.id,
+            batchId,
+            mobileHash: member.mobileHash,
+            mobileEnc: member.mobileEnc,
+            mobileMask: member.mobileMask,
+            carrier: member.carrier,
+            fallbackMode: issue.fallbackMode,
+            finalStatus: "PENDING",
+            billCount: 0,
+          },
+        });
+        await prisma.msgChildAttempt.create({
+          data: {
+            parentMsgId,
+            attemptNo: 1,
+            channelFormat: tplApproved ? "RCS_5G" : "SMS_TEXT",
+            driverMode: "AGGREGATOR_API",
+            channelConfigId: HUIWANG_5G_CHANNEL_ID,
+            upstreamMsgId: `${msgId}:${mobile}`,
+            sendStatus: "ACCEPTED",
+          },
+        });
+      }
+    } else {
+      const driver = new MockFourNetDriver("CMCC");
+      await driver.sendBatch({
+        batchId: `TEST-${issue.issueNo}`,
+        issueId: issue.id,
+        chatbotUri: "sip:106805719999@botplatform.rcs.chinamobile.com",
+        format: "RCS_5G",
+        cardPayload: issue.cardPayloadJson,
+        smsFallbackText: issue.smsFallbackText,
+        rcsTimeoutSeconds: 60,
+        items: testMembers.map((m, idx) => ({ parentMsgId: `TST-${idx}`, mobile: `138571090${String(idx).padStart(2, "0")}` })),
+      });
+    }
 
     const updated = await prisma.newsIssue.update({
       where: { id },
@@ -971,10 +1191,10 @@ export function registerGovRoutes(app: FastifyInstance, redis: Redis, coolingQue
       targetId: issue.id,
       clientIp: getClientIp(req),
       result: "SUCCESS",
-      detailJson: { issueNo: issue.issueNo, testCount: testMembers.length },
+      detailJson: { issueNo: issue.issueNo, testCount: testMembers.length, mode: dispatchMode },
     });
 
-    return { ok: true, issue: updated, testSentCount: testMembers.length };
+    return { ok: true, mode: dispatchMode, issue: updated, testSentCount: testMembers.length };
   });
 
   // 提交复审（校验护栏 1 + 5 + 6）
@@ -1176,7 +1396,7 @@ export function registerGovRoutes(app: FastifyInstance, redis: Redis, coolingQue
     return res;
   });
 
-  // 演示跳过剩余冷静期立即完成四网投递与回落统计
+  // 立即下发：若汇网 5G 已启用且本期模板已过审则走真实 5G 群发，否则走高仿真演示批次
   app.post("/api/internal/gov/issues/:id/dispatch-now", { preHandler: [canWrite] }, async (req, reply) => {
     const { id } = req.params as { id: string };
     const issue = await prisma.newsIssue.findUnique({ where: { id } });
@@ -1186,6 +1406,117 @@ export function registerGovRoutes(app: FastifyInstance, redis: Redis, coolingQue
     }
     const existingJob = await coolingQueue.getJob(`cool_${issue.id}`);
     if (existingJob) await existingJob.remove().catch(() => {});
+
+    const hwCfg = await loadHuiwang5gRuntimeConfig();
+    const payloadObj =
+      issue.cardPayloadJson && typeof issue.cardPayloadJson === "object"
+        ? (issue.cardPayloadJson as Record<string, unknown>)
+        : {};
+    const tplId = Number(payloadObj.huiwangTemplateId);
+    const tplApproved =
+      payloadObj.huiwangTemplateStatus === "APPROVED" && Number.isFinite(tplId) && tplId > 0;
+
+    if (hwCfg.configured && hwCfg.enabled && tplApproved) {
+      const { driver } = await createHuiwang5gDriverFromConfig();
+      const [members, blacklists, quarantines] = await Promise.all([
+        prisma.recipientMember.findMany({ where: { groupId: issue.recipientGroupId } }),
+        prisma.blacklist.findMany({ where: { tenantId: issue.tenantId }, select: { mobileHash: true } }),
+        prisma.deadNumberQuarantine.findMany({ where: { status: "PAUSED" }, select: { mobileHash: true } }),
+      ]);
+      const blacklistSet = new Set(blacklists.map((b) => b.mobileHash));
+      const quarantineSet = new Set(quarantines.map((q) => q.mobileHash));
+
+      const batchId = `HW-${issue.issueNo}-${Date.now().toString().slice(-5)}`;
+      const eligible: Array<{ member: (typeof members)[number]; mobile: string }> = [];
+      let excluded = 0;
+
+      for (const m of members) {
+        if (blacklistSet.has(m.mobileHash) || quarantineSet.has(m.mobileHash)) {
+          excluded++;
+          await prisma.msgParentTask.create({
+            data: {
+              parentMsgId: `PM-${batchId}-EX-${excluded}`,
+              tenantId: issue.tenantId,
+              issueId: issue.id,
+              batchId,
+              mobileHash: m.mobileHash,
+              mobileEnc: m.mobileEnc,
+              mobileMask: m.mobileMask,
+              carrier: m.carrier,
+              fallbackMode: issue.fallbackMode,
+              finalStatus: "EXCLUDED",
+              excludeReason: blacklistSet.has(m.mobileHash) ? "EX_BLACK" : "EX_EMPTY",
+              billCount: 0,
+            },
+          });
+          continue;
+        }
+        eligible.push({ member: m, mobile: decryptAes128Gcm(m.mobileEnc) });
+      }
+
+      const fallcode: 0 | 1 | 2 = issue.fallbackMode === "MODE_B" ? 2 : 1;
+      const msgIds: string[] = [];
+      for (let i = 0; i < eligible.length; i += 10000) {
+        const chunk = eligible.slice(i, i + 10000);
+        const sendRes = await driver.sendMessageMass({
+          templateId: tplId,
+          phoneList: chunk.map((c) => c.mobile),
+          fallcode,
+          callData: batchId.slice(0, 64),
+        });
+        const msgId = sendRes.msgIds[0] ?? `${batchId}-${i}`;
+        msgIds.push(msgId);
+        const parentRows = chunk.map((c, idx) => ({
+          parentMsgId: `PM-${batchId}-${i + idx + 1}`,
+          tenantId: issue.tenantId,
+          issueId: issue.id,
+          batchId,
+          mobileHash: c.member.mobileHash,
+          mobileEnc: c.member.mobileEnc,
+          mobileMask: c.member.mobileMask,
+          carrier: c.member.carrier,
+          fallbackMode: issue.fallbackMode,
+          finalStatus: "PENDING",
+          billCount: 0,
+        }));
+        const childRows = chunk.map((c, idx) => ({
+          parentMsgId: `PM-${batchId}-${i + idx + 1}`,
+          attemptNo: 1,
+          channelFormat: "RCS_5G" as MessageFormat,
+          driverMode: "AGGREGATOR_API" as const,
+          channelConfigId: HUIWANG_5G_CHANNEL_ID,
+          upstreamMsgId: `${msgId}:${c.mobile}`,
+          sendStatus: "ACCEPTED",
+        }));
+        await prisma.msgParentTask.createMany({ data: parentRows, skipDuplicates: true });
+        await prisma.msgChildAttempt.createMany({ data: childRows });
+      }
+
+      await prisma.newsIssue.update({
+        where: { id: issue.id },
+        data: { status: IssueStatus.DISPATCHING, coolingUntil: null },
+      });
+
+      const liveResult = {
+        mode: "HUIWANG_LIVE",
+        total: members.length,
+        sent: eligible.length,
+        excluded,
+        msgIds,
+      };
+      await writeAuditLog({
+        tenantId: issue.tenantId,
+        userId: req.authUser!.id,
+        realName: req.authUser!.realName,
+        module: "DISPATCH",
+        action: "ISSUE_DISPATCH_HUIWANG_LIVE",
+        targetId: issue.id,
+        clientIp: getClientIp(req),
+        result: "SUCCESS",
+        detailJson: liveResult,
+      });
+      return liveResult;
+    }
 
     const stats = await dispatchIssueSimulatedBatch(issue.id, redis);
     await writeAuditLog({

@@ -19,6 +19,15 @@ import {
   processZhixunMo,
   processZhixunReports,
 } from "../callbacks/zhixun.js";
+import {
+  DEFAULT_HUIWANG_GATEWAY,
+  DEFAULT_HUIWANG_SIGN_NAME,
+  HUIWANG_5G_CHANNEL_ID,
+  createHuiwang5gDriverFromConfig,
+  loadHuiwang5gRuntimeConfig,
+  processHuiwangReports,
+  processHuiwangUpstream,
+} from "../callbacks/huiwang5g.js";
 
 const OPS_ROLES: UserRole[] = ["OPS_ADMIN", "SEC_ADMIN"];
 const AUDIT_READ_ROLES: UserRole[] = ["OPS_ADMIN", "SEC_ADMIN", "AUDITOR"];
@@ -543,6 +552,236 @@ export function registerOpsRoutes(app: FastifyInstance, redis: Redis): void {
       deliver_time: m.deliverTime,
     }));
     return processZhixunMo(rawLike, req.authUser!.tenantId, {
+      clientIp: getClientIp(req),
+    });
+  });
+
+  // O2+: 汇网 5G 消息 CSP 网关（路线 A · 三网统一 HTTP API）
+  app.get("/api/internal/ops/huiwang5g/status", { preHandler: [opsOnly] }, async (req) => {
+    const cfg = await loadHuiwang5gRuntimeConfig();
+    const q = (req.query ?? {}) as { probe?: string };
+    const publicBase = (process.env.PUBLIC_BASE_URL || "https://xm5g.foreverkeo.com").replace(/\/$/, "");
+    let probe: { healthy: boolean; balance?: number; rttMs?: number; error?: string } | undefined;
+
+    if (q.probe === "1" && cfg.configured) {
+      const start = Date.now();
+      try {
+        const { driver } = await createHuiwang5gDriverFromConfig();
+        const bal = await driver.queryBalance();
+        const rttMs = Date.now() - start;
+        await prisma.channelConfig.updateMany({
+          where: { id: HUIWANG_5G_CHANNEL_ID },
+          data: { healthy: true, lastRttMs: rttMs },
+        });
+        probe = { healthy: true, balance: bal.balance, rttMs };
+      } catch (err) {
+        const rttMs = Date.now() - start;
+        await prisma.channelConfig.updateMany({
+          where: { id: HUIWANG_5G_CHANNEL_ID },
+          data: { healthy: false, lastRttMs: rttMs },
+        });
+        probe = {
+          healthy: false,
+          rttMs,
+          error: err instanceof Error ? err.message : "汇网 5G 连通性检测失败",
+        };
+      }
+    }
+
+    const upstreamLogs = await prisma.sysAuditLog.findMany({
+      where: {
+        tenantId: req.authUser!.tenantId,
+        module: "CALLBACK_HUIWANG_5G",
+        action: "HUIWANG_UPSTREAM_RECEIVED",
+      },
+      orderBy: { createdAt: "desc" },
+      take: 5,
+      select: { createdAt: true, detailJson: true },
+    });
+
+    const recentUpstream = upstreamLogs.flatMap((log) => {
+      const detail = (log.detailJson ?? {}) as { samples?: Array<Record<string, unknown>> };
+      return Array.isArray(detail.samples)
+        ? detail.samples.map((s) => ({ ...s, loggedAt: log.createdAt }))
+        : [];
+    });
+
+    return {
+      configured: cfg.configured,
+      enabled: cfg.enabled,
+      source: cfg.source,
+      gatewayUrl: cfg.gatewayUrl,
+      userNameMasked: cfg.userNameMasked,
+      signName: cfg.signName,
+      extcode: cfg.extcode,
+      autoRenew: cfg.autoRenew,
+      callbackTemplateUrl: `${publicBase}/api/callbacks/huiwang5g/template`,
+      callbackReportUrl: `${publicBase}/api/callbacks/huiwang5g/report`,
+      callbackUpstreamUrl: `${publicBase}/api/callbacks/huiwang5g/upstream`,
+      recentUpstream: recentUpstream.slice(0, 10),
+      ...(probe ? { probe } : {}),
+    };
+  });
+
+  app.put("/api/internal/ops/huiwang5g/config", { preHandler: [opsOnly] }, async (req, reply) => {
+    const body = (req.body ?? {}) as {
+      gatewayUrl?: string;
+      userName?: string;
+      password?: string;
+      signName?: string;
+      extcode?: string;
+      autoRenew?: boolean;
+      enabled?: boolean;
+    };
+
+    const existing = await loadHuiwang5gRuntimeConfig();
+    const gatewayUrl = (body.gatewayUrl?.trim() || existing.gatewayUrl || DEFAULT_HUIWANG_GATEWAY).replace(/\/$/, "");
+    const userName = body.userName?.trim() || existing.creds?.userName || "";
+    const password = body.password?.trim() || existing.creds?.password || "";
+    const signName = body.signName?.trim() || existing.signName || DEFAULT_HUIWANG_SIGN_NAME;
+    const extcode = body.extcode !== undefined ? body.extcode.trim() : existing.extcode;
+    const autoRenew = body.autoRenew !== undefined ? Boolean(body.autoRenew) : existing.autoRenew;
+    const enabled = body.enabled !== undefined ? Boolean(body.enabled) : existing.enabled;
+
+    if (!/^https?:\/\//i.test(gatewayUrl)) {
+      return reply.code(400).send({ error: "INVALID_GATEWAY", message: "网关地址必须以 http:// 或 https:// 开头" });
+    }
+    if (!userName || !password) {
+      return reply.code(400).send({
+        error: "CREDENTIALS_REQUIRED",
+        message: "首次配置必须完整填写汇网 userName 与 password",
+      });
+    }
+    if (!/^【.+】$/.test(signName)) {
+      return reply.code(400).send({
+        error: "INVALID_SIGN_NAME",
+        message: "签名格式必须包含中文方括号，例如：【浙江省公安厅新闻中心】",
+      });
+    }
+
+    const credEnc = encryptAes128Gcm(JSON.stringify({ userName, password, signName, extcode, autoRenew }));
+    await prisma.channelConfig.upsert({
+      where: { id: HUIWANG_5G_CHANNEL_ID },
+      update: {
+        endpointUrl: gatewayUrl,
+        credEnc,
+        enabled,
+      },
+      create: {
+        id: HUIWANG_5G_CHANNEL_ID,
+        name: "汇网 5G 消息 CSP 网关（三网统一 HTTP API）",
+        carrier: "CMCC",
+        driverMode: "AGGREGATOR_API",
+        supportedFormats: ["RCS_5G", "VMS_VIDEO", "SMS_TEXT"],
+        endpointUrl: gatewayUrl,
+        credEnc,
+        maxTps: 5000,
+        weight: 100,
+        isBackup: false,
+        enabled,
+        healthy: false,
+      },
+    });
+
+    await writeAuditLog({
+      tenantId: req.authUser!.tenantId,
+      userId: req.authUser!.id,
+      realName: req.authUser!.realName,
+      module: "CHANNEL",
+      action: "HUIWANG_5G_CONFIG_UPDATED",
+      targetId: HUIWANG_5G_CHANNEL_ID,
+      clientIp: getClientIp(req),
+      result: "SUCCESS",
+      detailJson: { gatewayUrl, signName, extcode, autoRenew, enabled },
+    });
+
+    const fresh = await loadHuiwang5gRuntimeConfig();
+    const publicBase = (process.env.PUBLIC_BASE_URL || "https://xm5g.foreverkeo.com").replace(/\/$/, "");
+    return {
+      configured: fresh.configured,
+      enabled: fresh.enabled,
+      source: fresh.source,
+      gatewayUrl: fresh.gatewayUrl,
+      userNameMasked: fresh.userNameMasked,
+      signName: fresh.signName,
+      extcode: fresh.extcode,
+      autoRenew: fresh.autoRenew,
+      callbackTemplateUrl: `${publicBase}/api/callbacks/huiwang5g/template`,
+      callbackReportUrl: `${publicBase}/api/callbacks/huiwang5g/report`,
+      callbackUpstreamUrl: `${publicBase}/api/callbacks/huiwang5g/upstream`,
+    };
+  });
+
+  app.post("/api/internal/ops/huiwang5g/test-plaintext", { preHandler: [opsOnly] }, async (req, reply) => {
+    const body = (req.body ?? {}) as { mobile?: string; content?: string };
+    const mobile = (body.mobile ?? "").trim();
+    const rawContent = (body.content ?? "").trim();
+    if (!isValidChineseMobile(mobile)) {
+      return reply.code(400).send({ error: "INVALID_MOBILE", message: "请输入合法的 11 位中国大陆手机号" });
+    }
+    if (!rawContent) {
+      return reply.code(400).send({ error: "CONTENT_REQUIRED", message: "测试文本内容不能为空" });
+    }
+
+    const { driver, config } = await createHuiwang5gDriverFromConfig();
+    const content = /^【[^】]+】/.test(rawContent) ? rawContent : `${config.signName}${rawContent}`;
+    const res = await driver.sendPlainText({
+      content,
+      phoneList: [mobile],
+      callData: `HWTEST-${Date.now()}`,
+    });
+    const msgId = res.msgIds[0] ?? "";
+    const p = protectMobile(mobile);
+
+    await writeAuditLog({
+      tenantId: req.authUser!.tenantId,
+      userId: req.authUser!.id,
+      realName: req.authUser!.realName,
+      module: "CHANNEL",
+      action: "HUIWANG_5G_TEST_SENT",
+      targetId: HUIWANG_5G_CHANNEL_ID,
+      clientIp: getClientIp(req),
+      result: "SUCCESS",
+      detailJson: { mobileMask: p.mobileMask, msgId },
+    });
+
+    return { ok: true, msgId, mobileMask: p.mobileMask };
+  });
+
+  app.post("/api/internal/ops/huiwang5g/pull-reports", { preHandler: [opsOnly] }, async (req) => {
+    const { driver } = await createHuiwang5gDriverFromConfig();
+    const receipts = await driver.pullReports(2000);
+    if (receipts.length === 0) {
+      return { total: 0, matched: 0, delivered: 0 };
+    }
+    const rawLike = receipts.map((r) => ({
+      msgId: r.upstreamMsgId.split(":")[0],
+      phone: r.mobile,
+      status: r.stdErrCode === "DELIVRD" ? "DELIVRD" : r.rawErrCode,
+      receiveTime: r.receiptAt.toISOString(),
+      toSmsType: r.deliveredFormat === "SMS_TEXT" ? 1 : r.deliveredFormat === "VMS_VIDEO" ? 2 : 0,
+    }));
+    return processHuiwangReports(redis, rawLike, {
+      clientIp: getClientIp(req),
+      tenantId: req.authUser!.tenantId,
+    });
+  });
+
+  app.post("/api/internal/ops/huiwang5g/pull-upstream", { preHandler: [opsOnly] }, async (req) => {
+    const { driver } = await createHuiwang5gDriverFromConfig();
+    const messages = await driver.pullUpstream(2000);
+    if (messages.length === 0) {
+      return { total: 0, unsubscribed: 0 };
+    }
+    const rawLike = messages.map((m) => ({
+      content: m.content,
+      phone: m.phone,
+      receiveTime: m.receiveTime,
+      destId: m.destId,
+      msgId: m.msgId,
+      callData: m.callData,
+    }));
+    return processHuiwangUpstream(rawLike, req.authUser!.tenantId, {
       clientIp: getClientIp(req),
     });
   });
